@@ -1,5 +1,5 @@
-use super::archive::{antigravity_targets, hash_targets};
-use super::delete_adapter::sqlite::run_sqlite_mutation;
+use super::archive::{antigravity_targets, hash_file, hash_targets};
+use super::delete_adapter::sqlite::{delete_shared_db_session, run_sqlite_mutation};
 use super::delete_adapter::{
     antigravity_store_root, delete_candidate, opencode_delete_args, run_delete,
     DELETE_ADAPTER_SOURCES, NO_DELETE_ADAPTER_SOURCES,
@@ -918,4 +918,84 @@ fn a_real_assessment_failure_still_reports_assessment_error() {
         vec!["already_cleaned".to_string()],
         "an existing bundle must never be called already-cleaned"
     );
+}
+
+/// Kilo keeps every session in one shared database: deleting a session
+/// removes its rows and leaves the database (and the other sessions) alone.
+#[test]
+fn kilo_delete_removes_rows_and_keeps_the_shared_db() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("kilo.db");
+    for sql in [
+        "CREATE TABLE session(id TEXT PRIMARY KEY,workspace TEXT);",
+        "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,data TEXT);",
+        "CREATE TABLE part(id TEXT PRIMARY KEY,session_id TEXT,message_id TEXT,data TEXT);",
+        "CREATE TABLE todo(id TEXT PRIMARY KEY,session_id TEXT,data TEXT);",
+        "INSERT INTO session VALUES('ses_target','/tmp/a');",
+        "INSERT INTO message VALUES('m1','ses_target','{}');",
+        "INSERT INTO part VALUES('p1','ses_target','m1','{}');",
+        "INSERT INTO todo VALUES('t1','ses_target','{}');",
+        "INSERT INTO session VALUES('ses_keep','/tmp/b');",
+        "INSERT INTO message VALUES('m2','ses_keep','{}');",
+        "INSERT INTO part VALUES('p2','ses_keep','m2','{}');",
+    ] {
+        let status = std::process::Command::new("sqlite3").arg(&db).arg(sql).status().unwrap();
+        assert!(status.success(), "{sql}");
+    }
+    let candidate = Candidate {
+        id: "ses_target".into(),
+        source: Source::Kilo,
+        modified: None,
+        path: db.clone(),
+        project: None,
+        parent_id: None,
+    };
+    delete_shared_db_session(&candidate).unwrap();
+
+    let count = |sql: &str| -> i64 {
+        let out = std::process::Command::new("sqlite3").arg(&db).arg(sql).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    assert_eq!(count("SELECT count(*) FROM session"), 1, "the other session stays");
+    assert_eq!(count("SELECT count(*) FROM session WHERE id='ses_target'"), 0);
+    assert_eq!(count("SELECT count(*) FROM message WHERE session_id='ses_target'"), 0);
+    assert_eq!(count("SELECT count(*) FROM part WHERE session_id='ses_target'"), 0);
+    assert_eq!(count("SELECT count(*) FROM todo WHERE session_id='ses_target'"), 0);
+    assert_eq!(count("SELECT count(*) FROM message WHERE session_id='ses_keep'"), 1);
+    assert!(db.exists(), "the shared database file stays");
+}
+
+/// Kiro keeps one directory per session: deleting the session removes the
+/// whole directory, not just the transcript file innen happens to read.
+#[test]
+fn kiro_delete_removes_the_session_directory() {
+    let (_kb, store, _source) = setup();
+    let dir = store.path().join("kiro").join("ses_dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("messages.jsonl"), "{}\n").unwrap();
+    std::fs::write(dir.join("session.json"), "{}").unwrap();
+    let candidate = Candidate {
+        id: "ses_dir".into(),
+        source: Source::Kiro,
+        modified: None,
+        path: dir.join("messages.jsonl"),
+        project: None,
+        parent_id: None,
+    };
+    let (sha256, bytes) = hash_file(&candidate.path).unwrap();
+    let assessment = Assessment {
+        session_id: candidate.id.clone(),
+        source: "kiro".into(),
+        modified: None,
+        source_bytes: bytes,
+        source_sha256: sha256,
+        eligible: true,
+        in_progress: false,
+        already_cleaned: false,
+        blockers: vec![],
+        blocker_codes: vec![],
+        targets: vec![candidate.path.clone()],
+    };
+    delete_candidate(&candidate, &assessment, None).unwrap();
+    assert!(!dir.exists(), "the whole session directory goes");
 }

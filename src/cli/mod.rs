@@ -184,10 +184,10 @@ pub(crate) fn run() -> i32 {
             let root = resolve_or_exit!(cli.root.clone());
             hook::cmd_hook(&root, &cli.format, args)
         }
-        Commands::Ingest => {
+        Commands::Ingest { dry_run } => {
             let root = resolve_or_exit!(cli.root.clone());
             let overrides: CliOverrides = (&cli).into();
-            harvest::cmd_ingest(&root, &cli.format, &overrides)
+            harvest::cmd_ingest(&root, &cli.format, &overrides, *dry_run)
         }
         Commands::Retention(args) => {
             let root = resolve_or_exit!(cli.root.clone());

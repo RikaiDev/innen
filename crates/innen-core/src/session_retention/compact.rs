@@ -131,6 +131,17 @@ pub(super) fn compact_and_attest(
     // Create compressed conversation with semantic extraction
     let conversation_id = format!("conversation:{source}:{}", candidate.id);
     let records = crate::conversation::read_all_dialogue(&located, &candidate.id)?;
+    if records.is_empty() {
+        // An empty dialogue means the read layer cannot see this session's
+        // content (a storage generation the reader does not support, not an
+        // empty session). Attesting nothing and purging the native bytes
+        // would destroy the conversation for zero value, so this is a hard
+        // failure the sweep reports per item; the session stays due and is
+        // retried once the read layer understands it.
+        return Err(Error::Proof(
+            "dialogue read produced no records; refusing to compact and purge a session the read layer cannot see".into(),
+        ));
+    }
     let latest_checkpoint =
         crate::conversation::checkpoint::latest_checkpoint_for_session(root, &candidate.id)?;
     let compressed = compress_conversation(CompressInput {

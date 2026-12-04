@@ -233,7 +233,7 @@ fn indexed_store_layout(candidate: &Candidate) -> Result<IndexedStoreLayout, Err
 }
 
 /// The tables an index database actually has.
-fn existing_tables(index_db: &Path) -> Vec<String> {
+pub(in crate::session_retention) fn existing_tables(index_db: &Path) -> Vec<String> {
     let output = Command::new("sqlite3")
         .arg(index_db)
         .arg("SELECT name FROM sqlite_master WHERE type='table';")
@@ -249,12 +249,40 @@ fn existing_tables(index_db: &Path) -> Vec<String> {
     }
 }
 
+/// Delete one session's rows from a shared database that holds every session.
+///
+/// Kilo keeps all sessions in one SQLite file (`kilo.db`): there is no
+/// per-session directory, so deletion is row deletion. The database file
+/// itself stays — it is shared with the tool, and shrinking it is a separate
+/// VACUUM decision, so the purge receipt records no file targets. Child rows
+/// go before the session row so foreign keys never block the delete.
+pub(in crate::session_retention) fn delete_shared_db_session(
+    candidate: &Candidate,
+) -> Result<(), Error> {
+    let id = &candidate.id;
+    // A store whose schema lacks one of these tables must still be
+    // reclaimable: a statement for an absent table is dropped instead of
+    // failing the whole session (same contract as delete_indexed_session).
+    let present = existing_tables(&candidate.path);
+    let session_tables = ["part", "message", "session_context_epoch", "session_input", "session_message", "session_share", "todo"];
+    for table in session_tables {
+        if !present.iter().any(|name| name == table) {
+            continue;
+        }
+        run_sqlite_mutation(
+            &candidate.path,
+            &format!("DELETE FROM {table} WHERE session_id='{id}';"),
+        )?;
+    }
+    run_sqlite_mutation(&candidate.path, &format!("DELETE FROM session WHERE id='{id}';"))
+}
+
 /// The directory that holds one session's files.
 ///
 /// Mcode, Copilot and Grok each keep a directory per session, and the
 /// transcript that innen reads is one file inside it. Removing only that
 /// file would leave the rest of the session behind.
-fn session_directory(candidate: &Candidate) -> PathBuf {
+pub(in crate::session_retention) fn session_directory(candidate: &Candidate) -> PathBuf {
     candidate
         .path
         .parent()

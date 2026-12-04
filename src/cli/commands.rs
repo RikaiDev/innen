@@ -83,8 +83,15 @@ pub(super) enum Commands {
     Harvest(HarvestArgs),
     /// Agent stop hooks: install config, snapshot on stop, list pending.
     Hook(HookArgs),
-    /// Ingest new inbox files into the journal.
-    Ingest,
+    /// Ingest new inbox files into the journal, then run the retention sweep:
+    /// every closed session is compacted, attested and purged; sessions still
+    /// in progress are kept.
+    Ingest {
+        /// Import and triage only: report what the sweep would compact and
+        /// purge without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Inventory, attest, and evidence-gate native coding-session retention.
     Retention(RetentionArgs),
     /// Prepare a bounded offline context packet from caller-selected JSON.

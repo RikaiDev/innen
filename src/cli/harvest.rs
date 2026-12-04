@@ -23,7 +23,12 @@ pub(super) struct HarvestArgs {
 use super::util::{escape_tsv_field, is_human};
 use innen_core::config::CliOverrides;
 
-pub(super) fn cmd_ingest(root: &std::path::Path, format: &str, cli: &CliOverrides) -> i32 {
+pub(super) fn cmd_ingest(
+    root: &std::path::Path,
+    format: &str,
+    cli: &CliOverrides,
+    dry_run: bool,
+) -> i32 {
     // Thin call: appends + watermark advance live in
     // innen-core::harvest::ingest::run. Credential hits are reported, never
     // appended.
@@ -50,6 +55,43 @@ pub(super) fn cmd_ingest(root: &std::path::Path, format: &str, cli: &CliOverride
             "{}",
             serde_json::to_string(&report).expect("ingest report serializes")
         );
+    }
+
+    // Ingest and harvest are one motion: the journal just accepted the
+    // session-end snapshots, so the native conversations they describe are
+    // due for the evidence-gated sweep right away. The compact transcript
+    // plus knowledge nodes preserve what a raw conversation meant, which is
+    // why nothing but the in-progress sessions stays behind.
+    let sweep_receipt = innen_core::session_retention::sweep(
+        root,
+        None,
+        None,
+        !dry_run,
+    )
+    .map_err(|error| error.to_string());
+    match sweep_receipt {
+        Ok(receipt) => {
+            if is_human(format) {
+                println!(
+                    "sweep\ttotal {}\teligible {}\tcompacted {}\tremoved {}\tin progress {}\talready cleaned {}",
+                    receipt.total,
+                    receipt.eligible,
+                    receipt.compactable,
+                    receipt.removed,
+                    receipt.in_progress,
+                    receipt.already_cleaned
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&receipt).expect("sweep receipt serializes")
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
     }
     0
 }

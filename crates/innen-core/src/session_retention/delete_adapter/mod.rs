@@ -14,6 +14,8 @@ pub(super) const DELETE_ADAPTER_SOURCES: &[Source] = &[
     Source::Claude,
     Source::Copilot,
     Source::Grok,
+    Source::Kilo,
+    Source::Kiro,
     Source::Mcode,
     Source::Opencode,
     Source::Qwen,
@@ -26,8 +28,6 @@ pub(super) const DELETE_ADAPTER_SOURCES: &[Source] = &[
 pub(super) const NO_DELETE_ADAPTER_SOURCES: &[Source] = &[
     Source::Cursor,
     Source::Gemini,
-    Source::Kilo,
-    Source::Kiro,
     Source::Vscode,
     Source::Freebuff,
 ];
@@ -97,14 +97,23 @@ pub(super) fn delete_candidate(
         Source::Claude | Source::Qwen => {
             fs::remove_file(&candidate.path).map_err(|error| io(&candidate.path, error))?;
         }
+        Source::Kiro => {
+            // One directory per session: messages.jsonl, session.json and any
+            // sibling state all belong to the session, so the directory goes.
+            let directory = session_directory(candidate);
+            if directory.is_dir() {
+                fs::remove_dir_all(&directory).map_err(|error| io(&directory, error))?;
+            } else if directory.exists() {
+                fs::remove_file(&directory).map_err(|error| io(&directory, error))?;
+            }
+        }
         Source::Antigravity => delete_antigravity(candidate, assessment)?,
+        Source::Kilo => delete_shared_db_session(candidate)?,
         Source::Mcode | Source::Copilot | Source::Grok => {
             delete_indexed_session(candidate, assessment)?
         }
         source @ (Source::Cursor
         | Source::Gemini
-        | Source::Kilo
-        | Source::Kiro
         | Source::Vscode
         | Source::Freebuff) => {
             debug_assert!(
@@ -118,8 +127,8 @@ pub(super) fn delete_candidate(
         }
     }
     // A receipt may only claim what actually happened on disk.
-    let remaining: Vec<_> = if candidate.source == Source::Opencode {
-        Vec::new() // the database file is shared; the CLI removes the rows
+    let remaining: Vec<_> = if matches!(candidate.source, Source::Opencode | Source::Kilo) {
+        Vec::new() // the database file is shared; the adapter removes the rows
     } else {
         assessment
             .targets
@@ -165,7 +174,7 @@ mod antigravity;
 pub(super) mod sqlite;
 
 use antigravity::delete_antigravity;
-use sqlite::delete_indexed_session;
+use sqlite::{delete_indexed_session, delete_shared_db_session, session_directory};
 
 /// Arguments for `opencode session delete`.
 ///

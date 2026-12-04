@@ -17,6 +17,10 @@ pub struct SweepReceipt {
     pub schema: &'static str,
     pub total: usize,
     pub eligible: usize,
+    /// Sessions still in progress: kept by design, never swept.
+    pub in_progress: usize,
+    /// Sessions whose native bundle is already gone.
+    pub already_cleaned: usize,
     /// Closed sessions whose only blocker is a missing extraction; sweep compacts them first.
     pub compactable: usize,
     pub blocked: usize,
@@ -61,11 +65,17 @@ pub fn sweep(
         .filter(|item| only_missing_extraction(item))
         .count();
     let mut receipt = SweepReceipt {
-        schema: "innen.session-retention-sweep.v2",
+        schema: "innen.session-retention-sweep.v3",
         total: assessments.len(),
         eligible,
+        in_progress: assessments.iter().filter(|item| item.in_progress).count(),
+        already_cleaned: assessments.iter().filter(|item| item.already_cleaned).count(),
         compactable,
-        blocked: assessments.len() - eligible - compactable,
+        blocked: assessments.len()
+            - eligible
+            - assessments.iter().filter(|item| item.in_progress).count()
+            - assessments.iter().filter(|item| item.already_cleaned).count()
+            - compactable,
         compacted: 0,
         removed: 0,
         failed: 0,

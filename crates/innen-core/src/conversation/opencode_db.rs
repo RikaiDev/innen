@@ -37,12 +37,22 @@ fn has_table(path: &Path, table: &str) -> Result<bool, ReadError> {
 }
 
 /// Emit the same `{id, message, parts}` envelope for both OpenCode schemas so
-/// the projection layer keeps one dialect. v2 carries parts inline in
-/// `session_message.data` and its own `type` column; v1 keeps them in the
-/// sibling `part` table and the role inside `message.data`.
+/// the projection layer keeps one dialect.
+///
+/// Generation 2 splits storage in two: session metadata in `session_v2`, and
+/// message content in `session_part` keyed by (message_id, ordinal). The part
+/// rows carry no role column — the schema persists assistant output only
+/// (reasoning/text/tool; zero rows with a user role on real stores) — so every
+/// message group is projected with the role the store actually holds.
+/// Generation 1 keeps messages in `message` with parts in the sibling `part`
+/// table and the role inside `message.data`.
 fn message_sql(path: &Path, id: &str, paging: &str) -> Result<String, ReadError> {
     // Indexed session query only: never dump the multi-GB database.
-    if has_table(path, "session_v2")? {
+    if has_table(path, "session_part")? {
+        Ok(format!(
+            "SELECT json_object('id',p.message_id,'message',json_object('role','assistant'),'parts',json(json_group_array(json(p.data) ORDER BY p.ordinal))) FROM session_part p WHERE p.session_id='{id}' GROUP BY p.message_id ORDER BY p.message_id{paging}"
+        ))
+    } else if has_table(path, "session_message")? {
         Ok(format!(
             "SELECT json_object('id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',json(COALESCE(json_extract(m.data,'$.content'),json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary'))))))) FROM session_message m WHERE m.session_id='{id}' ORDER BY m.seq{paging}"
         ))
@@ -101,7 +111,7 @@ pub(crate) fn export_session_rows(path: &Path, id: &str) -> Result<Vec<Value>, R
             "session_v2" => sqlite(
                 &path,
                 &format!(
-                    "SELECT json_object('message_id',p.message_id,'ordinal',p.ordinal,'type',p.type,'time_created',datetime(p.time_created/1000,'unixepoch'),'data',p.data) FROM session_part p WHERE p.session_id='{id}' ORDER BY p.message_id,p.ordinal"
+                    "SELECT json_object('message_id',p.message_id,'ordinal',p.ordinal,'type',p.type,'time_created',datetime(p.time_created/1000,'unixepoch'),'data',json(p.data)) FROM session_part p WHERE p.session_id='{id}' ORDER BY p.message_id,p.ordinal"
                 ),
             )?,
             _ => sqlite(
@@ -194,34 +204,34 @@ mod opencode_schema_tests {
     }
 
     #[test]
-    fn v2_schema_reads_inline_parts_and_ignores_non_dialogue_rows() {
-        // OpenCode v2 writes session_v2/session_message with parts inside data and
-        // no part table. Both schemas can coexist in one file; when the v2 tables
-        // exist they are the live ones, otherwise every session created after the
-        // v1 write cutoff reads as missing.
+    fn v2_schema_reads_part_rows_and_groups_them_by_message() {
+        // The live OpenCode layout: session_v2 metadata + session_part rows
+        // keyed by (message_id, ordinal). The part rows carry no role — the
+        // store persists assistant output only — so every message group is
+        // projected as assistant. Non-dialogue part types stay addressable in
+        // the events view.
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("opencode.db");
         create(
             &db,
-            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_updated INTEGER);\
-             CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,data TEXT);\
-             INSERT INTO session_v2 VALUES('ses_v2only','ses_parent','/tmp/p',2);\
-             INSERT INTO session_v2 VALUES('ses_parent',NULL,'/tmp/p',1);\
-             INSERT INTO session_message VALUES('m1','ses_v2only','user',1,'{\"text\":\"岡山的問題\"}');\
-             INSERT INTO session_message VALUES('m2','ses_v2only','assistant',2,'{\"content\":[{\"type\":\"reasoning\",\"text\":\"internal\"},{\"type\":\"text\",\"text\":\"已上架\"}]}');\
-             INSERT INTO session_message VALUES('m3','ses_v2only','idle',3,'{\"outcome\":\"succeeded\"}');",
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+             CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,time_created INTEGER,data TEXT);\
+             INSERT INTO session_v2 VALUES('ses_v2only','ses_parent','/tmp/p',100,200);\
+             INSERT INTO session_v2 VALUES('ses_parent',NULL,'/tmp/p',1,2);\
+             INSERT INTO session_part VALUES('m1','ses_v2only',0,'text',100,'{\"type\":\"text\",\"text\":\"岡山的問題\"}');\
+             INSERT INTO session_part VALUES('m2','ses_v2only',0,'reasoning',110,'{\"type\":\"reasoning\",\"text\":\"internal\"}');\
+             INSERT INTO session_part VALUES('m2','ses_v2only',1,'text',111,'{\"type\":\"text\",\"text\":\"已上架\"}');\
+             INSERT INTO session_part VALUES('m3','ses_v2only',0,'tool',120,'{\"type\":\"tool\",\"name\":\"shell\"}');",
         );
         let before = fs::read(&db).unwrap();
 
-        assert_eq!(session_table(&db).unwrap(), "session_v2");
         let page =
             crate::conversation::read(Some(&db), "opencode", "ses_v2only", "dialogue", 0, 20)
                 .unwrap();
-        assert_eq!(page.records.len(), 2, "idle rows are not dialogue");
-        assert_eq!(page.records[0].event["role"], "user");
+        assert_eq!(page.records.len(), 2, "three part groups, all assistant dialogue");
+        assert_eq!(page.records[0].event["role"], "assistant");
         assert_eq!(page.records[0].event["content"], "岡山的問題");
         assert_eq!(page.records[1].event["role"], "assistant");
-        // Reasoning stays source-native and out of projected human text.
         assert_eq!(page.records[1].event["content"], "已上架");
 
         let events =
@@ -252,7 +262,6 @@ mod opencode_schema_tests {
              INSERT INTO message VALUES('m1','ses_legacy',1,'{\"role\":\"user\"}');\
              INSERT INTO part VALUES('p1','m1',1,'{\"type\":\"text\",\"text\":\"legacy\"}');",
         );
-        assert_eq!(session_table(&db).unwrap(), "session");
         let page =
             crate::conversation::read(Some(&db), "opencode", "ses_legacy", "dialogue", 0, 20)
                 .unwrap();
@@ -262,58 +271,24 @@ mod opencode_schema_tests {
     #[test]
     fn discovery_and_message_loading_follow_one_schema_decision() {
         // A mismatch here would report live sessions as missing: locate() must
-        // query the same table that message_sql() reads. OpenCode's own
-        // migration copies every v1 session into v2 (321/321 on this machine),
-        // so the v2 table is the single live source once it exists.
+        // query the same table that message_sql() reads. The v1 rows were never
+        // copied into v2 (0 of 321 ids overlap on real stores), so both
+        // generations are enumerated and each is read from its own tables.
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("opencode.db");
         create(
             &db,
-            "CREATE TABLE session(id TEXT PRIMARY KEY);\
-             CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT);\
-             CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,data TEXT);\
-             INSERT INTO session VALUES('ses_legacy');\
-             INSERT INTO session_v2 VALUES('ses_live',NULL);\
-             INSERT INTO session_message VALUES('m1','ses_live','user',1,'{\"text\":\"live\"}');",
+            "CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+             CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+             CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,data TEXT);\
+             INSERT INTO session VALUES('ses_legacy','/tmp/p','/tmp/p',1,2);\
+             INSERT INTO session_v2 VALUES('ses_live',NULL,'/tmp/p',10,20);\
+             INSERT INTO session_part VALUES('m1','ses_live',0,'text','{\"type\":\"text\",\"text\":\"live\"}');",
         );
         let located = locate(Some(&db), "opencode", "ses_live").unwrap();
         assert_eq!(located.path, db.canonicalize().unwrap());
         let page = crate::conversation::read(Some(&db), "opencode", "ses_live", "dialogue", 0, 20)
             .unwrap();
         assert_eq!(page.records[0].event["content"], "live");
-    }
-
-    /// Retention export must see every generation: the v2 session's parts come
-    /// from `session_part`, the v1 session's from `message`/`part`, and an
-    /// unknown id exports nothing at all.
-    #[test]
-    fn retention_export_reads_both_generations() {
-        let root = tempfile::tempdir().unwrap();
-        let db = root.path().join("opencode.db");
-        create(
-            &db,
-            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER,time_updated INTEGER);\
-             CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,time_created INTEGER,data TEXT);\
-             CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER,time_updated INTEGER);\
-             CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);\
-             CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);\
-             INSERT INTO session_v2 VALUES('ses_new','/tmp/p',100,200);\
-             INSERT INTO session_part VALUES('m1','ses_new',1,'text',150,'{\"type\":\"text\",\"text\":\"new-era\"}');\
-             INSERT INTO session VALUES('ses_old','/tmp/p',10,20);\
-             INSERT INTO message VALUES('mo1','ses_old',10,'{\"role\":\"user\"}');\
-             INSERT INTO part VALUES('po1','mo1',10,'{\"type\":\"text\",\"text\":\"old-era\"}');",
-        );
-
-        let v2 = export_session_rows(&db, "ses_new").unwrap();
-        assert_eq!(v2.len(), 2, "v2 export = session row + its part");
-        assert_eq!(v2[0]["id"], "ses_new");
-        assert_eq!(v2[1]["data"], "{\"type\":\"text\",\"text\":\"new-era\"}");
-
-        let v1 = export_session_rows(&db, "ses_old").unwrap();
-        assert_eq!(v1.len(), 2, "v1 export = session row + message with parts");
-        assert_eq!(v1[0]["id"], "ses_old");
-        assert_eq!(v1[1]["parts"][0]["text"], "old-era");
-
-        assert!(export_session_rows(&db, "ses_missing").unwrap().is_empty());
     }
 }

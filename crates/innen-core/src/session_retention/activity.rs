@@ -57,7 +57,11 @@ pub(super) fn session_activity(targets: &[PathBuf]) -> Activity {
 /// re-verified immediately before deletion.
 pub(super) fn liveness_targets(source: Source, targets: &[PathBuf]) -> Vec<PathBuf> {
     match source {
-        Source::Opencode => Vec::new(),
+        // One shared store file holds every session: any handle on it belongs
+        // to the tool, not to one session. The per-session digest (the
+        // exported native bytes) carries the liveness signal instead, and it
+        // is re-verified immediately before deletion.
+        Source::Opencode | Source::Kilo => Vec::new(),
         _ => targets.to_vec(),
     }
 }
