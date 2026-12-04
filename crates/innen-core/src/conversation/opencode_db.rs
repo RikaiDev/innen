@@ -58,17 +58,65 @@ pub fn load_database(located: &Located, id: &str, offset: usize) -> Result<Vec<V
     sqlite(&located.path, &sql)
 }
 
-pub(crate) fn load_database_session(path: &Path, id: &str) -> Result<Vec<Value>, ReadError> {
-    let path = database_path(path);
-    sqlite(&path, &message_sql(&path, id, "")?)
-}
-
 pub(crate) fn database_path(path: &Path) -> PathBuf {
     if path.is_dir() {
         path.join("opencode.db")
     } else {
         path.to_owned()
     }
+}
+
+/// OpenCode generations present in one file, newest first. v1 rows stopped
+/// being written on 2026-09-09 and were never copied into v2 — on real stores
+/// the two generations do not overlap — so enumerating only the newest table
+/// made a whole generation invisible to retention.
+pub(crate) fn session_tables(path: &Path) -> Result<Vec<&'static str>, ReadError> {
+    let mut tables = Vec::new();
+    if has_table(path, "session_v2")? {
+        tables.push("session_v2");
+    }
+    if has_table(path, "session")? {
+        tables.push("session");
+    }
+    Ok(tables)
+}
+
+/// Retention export for one session from whichever generation holds its row.
+/// v2 keeps parts in `session_part`; v1 keeps messages in `message` with parts
+/// in `part`. A session with no parts exports its own row, so the attestation
+/// hash still covers a real byte basis even for an empty session.
+pub(crate) fn export_session_rows(path: &Path, id: &str) -> Result<Vec<Value>, ReadError> {
+    let path = database_path(path);
+    for table in session_tables(&path)? {
+        let rows = sqlite(
+            &path,
+            &format!(
+                "SELECT json_object('id',id,'directory',directory,'time_created',datetime(time_created/1000,'unixepoch'),'time_updated',datetime(time_updated/1000,'unixepoch')) FROM {table} WHERE id='{id}'"
+            ),
+        )?;
+        if rows.is_empty() {
+            continue;
+        }
+        let parts = match table {
+            "session_v2" => sqlite(
+                &path,
+                &format!(
+                    "SELECT json_object('id',p.id,'message_id',p.message_id,'ordinal',p.ordinal,'type',p.type,'data',p.data) FROM session_part p WHERE p.session_id='{id}' ORDER BY p.message_id,p.ordinal"
+                ),
+            )?,
+            _ => sqlite(
+                &path,
+                &format!(
+                    "SELECT json_object('id',m.id,'data',m.data,'parts',json((SELECT json_group_array(json(p.data)) FROM (SELECT data FROM part WHERE message_id=m.id ORDER BY time_created,id) p))) FROM message m WHERE m.session_id='{id}' ORDER BY m.time_created,m.id"
+                ),
+            )?,
+        };
+        if parts.is_empty() {
+            return Ok(rows);
+        }
+        return Ok(rows.into_iter().chain(parts).collect());
+    }
+    Ok(Vec::new())
 }
 
 pub(crate) fn database_child_sessions(path: &Path, id: &str) -> Result<Vec<String>, ReadError> {
@@ -233,5 +281,39 @@ mod opencode_schema_tests {
         let page = crate::conversation::read(Some(&db), "opencode", "ses_live", "dialogue", 0, 20)
             .unwrap();
         assert_eq!(page.records[0].event["content"], "live");
+    }
+
+    /// Retention export must see every generation: the v2 session's parts come
+    /// from `session_part`, the v1 session's from `message`/`part`, and an
+    /// unknown id exports nothing at all.
+    #[test]
+    fn retention_export_reads_both_generations() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("opencode.db");
+        create(
+            &db,
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+             CREATE TABLE session_part(id TEXT PRIMARY KEY,message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,data TEXT);\
+             CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+             CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);\
+             CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);\
+             INSERT INTO session_v2 VALUES('ses_new','/tmp/p',100,200);\
+             INSERT INTO session_part VALUES('p1','m1','ses_new',1,'text','{\"type\":\"text\",\"text\":\"new-era\"}');\
+             INSERT INTO session VALUES('ses_old','/tmp/p',10,20);\
+             INSERT INTO message VALUES('mo1','ses_old',10,'{\"role\":\"user\"}');\
+             INSERT INTO part VALUES('po1','mo1',10,'{\"type\":\"text\",\"text\":\"old-era\"}');",
+        );
+
+        let v2 = export_session_rows(&db, "ses_new").unwrap();
+        assert_eq!(v2.len(), 2, "v2 export = session row + its part");
+        assert_eq!(v2[0]["id"], "ses_new");
+        assert_eq!(v2[1]["data"], "{\"type\":\"text\",\"text\":\"new-era\"}");
+
+        let v1 = export_session_rows(&db, "ses_old").unwrap();
+        assert_eq!(v1.len(), 2, "v1 export = session row + message with parts");
+        assert_eq!(v1[0]["id"], "ses_old");
+        assert_eq!(v1[1]["parts"][0]["text"], "old-era");
+
+        assert!(export_session_rows(&db, "ses_missing").unwrap().is_empty());
     }
 }

@@ -12,7 +12,6 @@
 use crate::conversation::resume::{find_all_candidates, Candidate};
 use crate::conversation::sources::{self, Source};
 use crate::graph::materialize;
-use crate::ids::sha256_hex;
 use crate::journal::{observed_utc_now, Journal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,6 +35,7 @@ mod inventory;
 mod policy;
 mod purge;
 mod receipt;
+mod store;
 mod support;
 mod sweep;
 mod types;
@@ -45,6 +45,7 @@ pub use compact::{CompactRecord, COMPACT_DIR};
 pub use delete_adapter::retention_source_names;
 pub use inventory::{inventory, summarize_inventory};
 pub use purge::purge;
+pub(crate) use store::adapter_for;
 pub use support::cutoff_utc;
 pub use sweep::{sweep, SweepItem, SweepReceipt};
 pub use types::{

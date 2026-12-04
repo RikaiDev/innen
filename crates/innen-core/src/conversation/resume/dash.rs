@@ -5,7 +5,7 @@ use super::super::sources::{self, Source};
 use super::super::ReadError;
 use super::{latest_event_timestamp, system_time_to_rfc3339, Candidate};
 
-pub(super) fn scan_dash_named_projects(
+pub(crate) fn scan_dash_named_projects(
     source: Source,
     root: &Path,
     target_paths: &[PathBuf],

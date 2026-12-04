@@ -6,7 +6,7 @@ use super::super::sources::{self, Source};
 use super::super::ReadError;
 use super::Candidate;
 
-pub(super) fn scan_kilo_sessions(
+pub(crate) fn scan_kilo_sessions(
     root: &Path,
     target_paths: &[PathBuf],
     candidates: &mut Vec<Candidate>,

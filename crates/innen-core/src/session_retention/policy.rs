@@ -81,22 +81,18 @@ pub(super) fn assess_candidate_with_graph(
     let mut blockers = Vec::new();
     let mut blocker_codes = Vec::new();
 
-    if matches!(candidate.source, Source::Opencode | Source::Kilo) {
-        let children = match candidate.source {
-            Source::Kilo => {
-                sources::kilo_db::database_child_sessions(&candidate.path, &candidate.id)
-            }
-            _ => sources::database_child_sessions(&candidate.path, &candidate.id),
-        }
+    // The adapter owns which sources can have children and where to look.
+    let children = adapter_for(candidate.source)
+        .ok_or_else(|| Error::Proof(format!("no store adapter for {}", candidate.source.as_str())))?
+        .child_sessions(candidate)
         .map_err(|error| Error::Conversation(error.to_string()))?;
-        if !children.is_empty() {
-            blockers.push(format!(
-                "{} delete would also remove child sessions; attest and purge children first: {}",
-                candidate.source.as_str(),
-                children.join(",")
-            ));
-            blocker_codes.push(BLOCKER_CHILD_SESSIONS.into());
-        }
+    if !children.is_empty() {
+        blockers.push(format!(
+            "{} delete would also remove child sessions; attest and purge children first: {}",
+            candidate.source.as_str(),
+            children.join(",")
+        ));
+        blocker_codes.push(BLOCKER_CHILD_SESSIONS.into());
     }
 
     let proof_candidates = graph

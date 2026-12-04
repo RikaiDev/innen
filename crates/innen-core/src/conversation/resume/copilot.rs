@@ -16,7 +16,7 @@ use super::super::sources::{self, Source};
 use super::super::ReadError;
 use super::{system_time_to_rfc3339, Candidate};
 
-pub(super) fn scan_copilot_sessions(
+pub(crate) fn scan_copilot_sessions(
     root: &Path,
     target_paths: &[PathBuf],
     candidates: &mut Vec<Candidate>,

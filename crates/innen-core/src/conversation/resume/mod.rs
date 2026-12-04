@@ -23,15 +23,15 @@ mod mcode;
 mod opencode;
 mod time;
 
-use antigravity::scan_antigravity_sessions;
-use codex::scan_codex_sessions;
-use copilot::scan_copilot_sessions;
-use dash::scan_dash_named_projects;
-use grok::scan_grok_sessions;
-use kilo::scan_kilo_sessions;
-use kiro::scan_kiro_sessions;
-use mcode::scan_mcode_sessions;
-use opencode::scan_opencode_sessions;
+pub(crate) use antigravity::scan_antigravity_sessions;
+pub(crate) use codex::scan_codex_sessions;
+pub(crate) use copilot::scan_copilot_sessions;
+pub(crate) use dash::scan_dash_named_projects;
+pub(crate) use grok::scan_grok_sessions;
+pub(crate) use kilo::scan_kilo_sessions;
+pub(crate) use kiro::scan_kiro_sessions;
+pub(crate) use mcode::scan_mcode_sessions;
+pub(crate) use opencode::scan_opencode_sessions;
 
 pub(crate) use time::system_time_to_rfc3339;
 
@@ -213,41 +213,15 @@ pub fn find_all_candidates(
     };
 
     let mut candidates = Vec::new();
-    let empty_targets: [PathBuf; 0] = [];
     for (source, root) in stores {
         if source_filter.is_some_and(|s| s != source) {
             continue;
         }
-        match source {
-            Source::Claude | Source::Qwen => {
-                scan_dash_named_projects(source, &root, &empty_targets, &mut candidates)?;
-            }
-            Source::Codex => {
-                scan_codex_sessions(&root, &empty_targets, &mut candidates)?;
-            }
-            Source::Antigravity => {
-                scan_antigravity_sessions(&root, &empty_targets, &mut candidates)?;
-            }
-            Source::Opencode => {
-                scan_opencode_sessions(&root, &empty_targets, &mut candidates)?;
-            }
-            Source::Mcode => {
-                scan_mcode_sessions(&root, &empty_targets, &mut candidates)?;
-            }
-            Source::Copilot => {
-                scan_copilot_sessions(&root, &empty_targets, &mut candidates)?;
-            }
-            Source::Grok => {
-                scan_grok_sessions(&root, &empty_targets, &mut candidates)?;
-            }
-            Source::Kilo => {
-                scan_kilo_sessions(&root, &empty_targets, &mut candidates)?;
-            }
-            Source::Kiro => {
-                scan_kiro_sessions(&root, &empty_targets, &mut candidates)?;
-            }
-            _ => {}
-        }
+        // One adapter per storage layout: generation and schema evolution are
+        // the adapter's concern, never a match here.
+        let adapter = crate::session_retention::adapter_for(source)
+            .ok_or_else(|| ReadError(format!("no store adapter for {}", source.as_str())))?;
+        candidates.extend(adapter.candidates(source, &root)?);
     }
 
     Ok(deduplicate_candidates(candidates))

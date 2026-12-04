@@ -407,6 +407,87 @@ fn inventory_summary_is_bounded_and_aggregated() {
     assert!(!json.contains("session_id"));
 }
 
+/// Both OpenCode generations are inventoried from one store: the recent v2
+/// session is inside the window, a v1 session from before the app's storage
+/// migration ages out into the compression gate. No generation is invisible.
+#[test]
+fn both_opencode_generations_are_inventoried() {
+    let kb = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let db = store.path().join("opencode.db");
+    for sql in [
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);",
+        "CREATE TABLE session_part(id TEXT PRIMARY KEY,message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,data TEXT);",
+        "CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER,time_updated INTEGER);",
+        "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);",
+        "CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);",
+    ] {
+        let status = std::process::Command::new("sqlite3").arg(&db).arg(sql).status().unwrap();
+        assert!(status.success());
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let day_ms = 86_400 * 1000;
+    let sqls = [
+        // v2 session: created yesterday, inside the window.
+        format!(
+            "INSERT INTO session_v2 VALUES('ses_newgen',NULL,'/tmp/p',{},{});",
+            now_ms - day_ms,
+            now_ms - day_ms
+        ),
+        "INSERT INTO session_part VALUES('p1','m1','ses_newgen',1,'text','{\"type\":\"text\",\"text\":\"new generation\"}');".to_string(),
+        // v1 session: last touched 90 days ago, past the window.
+        format!(
+            "INSERT INTO session VALUES('ses_oldgen','/tmp/p',{},{});",
+            now_ms - 90 * day_ms,
+            now_ms - 90 * day_ms
+        ),
+        format!(
+            "INSERT INTO message VALUES('mo1','ses_oldgen',{},'{{\"role\":\"user\"}}');",
+            now_ms - 90 * day_ms
+        ),
+    ];
+    for sql in sqls {
+        let status = std::process::Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+        assert!(status.success(), "{sql}");
+    }
+
+    let assessments = inventory(
+        kb.path(),
+        Some(Source::Opencode),
+        Some(store.path()),
+        DEFAULT_RETENTION_DAYS,
+    )
+    .unwrap();
+    assert_eq!(assessments.len(), 2, "both generations are enumerated");
+
+    let newgen = assessments
+        .iter()
+        .find(|a| a.session_id == "ses_newgen")
+        .unwrap();
+    assert!(newgen.in_window, "recent v2 session is inside the window");
+    assert!(!newgen.eligible);
+    assert!(newgen.blocker_codes.is_empty());
+
+    let oldgen = assessments
+        .iter()
+        .find(|a| a.session_id == "ses_oldgen")
+        .unwrap();
+    assert!(!oldgen.in_window, "the 90-day-old v1 session is due");
+    assert_eq!(
+        oldgen.blocker_codes,
+        vec![BLOCKER_NEEDS_COMPRESSION.to_string()]
+    );
+    assert!(oldgen.source_bytes > 0, "the v1 bundle covers real rows");
+
+    let summary = summarize_inventory(&assessments);
+    assert_eq!(summary.in_window, 1);
+    assert_eq!(summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 1);
+    assert_eq!(summary.already_cleaned, 0);
+}
+
 /// The retention window is a keep decision, not a blocker: a session inside
 /// the window and a session whose native bundle is already gone are counted
 /// in their own summary fields, never as blocker codes.

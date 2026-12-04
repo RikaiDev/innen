@@ -10,7 +10,7 @@ use super::{
     collect_files_with_suffixes, latest_event_timestamp, system_time_to_rfc3339, Candidate,
 };
 
-pub(super) fn scan_codex_sessions(
+pub(crate) fn scan_codex_sessions(
     root: &Path,
     target_paths: &[PathBuf],
     candidates: &mut Vec<Candidate>,

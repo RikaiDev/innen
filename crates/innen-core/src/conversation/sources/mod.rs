@@ -8,7 +8,7 @@ pub mod freebuff;
 pub mod kilo_db;
 pub mod kiro;
 pub(crate) use super::opencode_db::{
-    database_child_sessions, load_database_session, session_table, sqlite,
+    database_child_sessions, export_session_rows, session_table, sqlite,
 };
 
 /// Whether an Antigravity conversation database still holds dialogue.

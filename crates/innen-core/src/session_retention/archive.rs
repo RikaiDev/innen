@@ -46,37 +46,19 @@ pub(super) fn find_candidate(
         .ok_or_else(|| Error::Proof(format!("session not found: {}:{id}", source.as_str())))
 }
 
-pub(super) struct Bundle {
+pub(crate) struct Bundle {
     pub(super) sha256: String,
     pub(super) bytes: u64,
     pub(super) targets: Vec<PathBuf>,
 }
 
+/// The per-source bundle builders moved to `store.rs` (the StoreAdapter
+/// port); `bundle` was the last place the retention layer matched on `Source`
+/// for content hashing.
 pub(super) fn bundle(candidate: &Candidate) -> Result<Bundle, Error> {
-    if matches!(candidate.source, Source::Opencode | Source::Kilo) {
-        let rows = match candidate.source {
-            Source::Kilo => sources::kilo_db::load_database_session(&candidate.path, &candidate.id),
-            _ => sources::load_database_session(&candidate.path, &candidate.id),
-        }
-        .map_err(|error| Error::Conversation(error.to_string()))?;
-        let bytes = serde_json::to_vec(&rows).expect("database export serializes");
-        return Ok(Bundle {
-            sha256: sha256_hex(&bytes),
-            bytes: bytes.len() as u64,
-            targets: vec![candidate.path.clone()],
-        });
-    }
-    let targets = if candidate.source == Source::Antigravity {
-        antigravity_targets(&candidate.path, &candidate.id)
-    } else {
-        let (sha256, bytes) = hash_file(&candidate.path)?;
-        return Ok(Bundle {
-            sha256,
-            bytes,
-            targets: vec![candidate.path.clone()],
-        });
-    };
-    hash_targets(&targets)
+    adapter_for(candidate.source)
+        .ok_or_else(|| Error::Proof(format!("no store adapter for {}", candidate.source.as_str())))?
+        .bundle(candidate)
 }
 
 pub(super) fn antigravity_targets(path: &Path, id: &str) -> Vec<PathBuf> {
@@ -207,7 +189,7 @@ fn points_inside(base: &Path, link: &Path) -> bool {
     resolved.starts_with(&base)
 }
 
-fn hash_file(path: &Path) -> Result<(String, u64), Error> {
+pub(super) fn hash_file(path: &Path) -> Result<(String, u64), Error> {
     let file = File::open(path).map_err(|error| io(path, error))?;
     hash_reader(file, path)
 }

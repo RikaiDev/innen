@@ -103,7 +103,7 @@ fn extract_antigravity_project_from_lines(lines: &[String]) -> Option<String> {
     }
 }
 
-pub(super) fn scan_antigravity_sessions(
+pub(crate) fn scan_antigravity_sessions(
     root: &Path,
     target_paths: &[PathBuf],
     candidates: &mut Vec<Candidate>,

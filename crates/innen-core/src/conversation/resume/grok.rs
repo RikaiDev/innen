@@ -19,7 +19,7 @@ use super::{system_time_to_rfc3339, Candidate};
 /// because any one can be the last thing the runtime advanced.
 const GROK_STREAMS: [&str; 3] = ["chat_history.jsonl", "events.jsonl", "updates.jsonl"];
 
-pub(super) fn scan_grok_sessions(
+pub(crate) fn scan_grok_sessions(
     root: &Path,
     target_paths: &[PathBuf],
     candidates: &mut Vec<Candidate>,
