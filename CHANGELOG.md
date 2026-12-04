@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.22.0] - 2026-12-04
+
+### Fixed
+
+- Retention summary semantics: a session inside the retention window is kept by
+  design, not blocked. `inside_retention_window` and `already_cleaned` are no
+  longer blocker codes; the summary (schema v2) reports them as separate
+  `in_window` / `already_cleaned` counts and `blocker_codes` carries only real
+  gates on due sessions. Purge derives its refusal reason from the triage
+  instead of an empty blocker list. (#15)
+
+### Added
+
+- Store-adapter port for retention: per-source knowledge of enumeration,
+  attestation bundles, and child sessions lives behind one trait with a
+  registry, replacing the last `Source` matches in the policy layer. (#16)
+- OpenCode retention now inventories **both storage generations**: v1
+  (`session`/`message`/`part`, 321 sessions on the reference store, 2026-07→09)
+  was invisible next to `session_v2` and could never age out. v2 attestation
+  bundles export the session's `session_part` rows. (#16)
+
 ## [0.21.1] - 2026-11-27
 
 ### Fixed
