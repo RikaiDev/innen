@@ -1,6 +1,29 @@
 # Changelog
 
-## [0.23.0] - 2026-12-05
+## [0.24.0] - 2026-12-05
+
+### Fixed
+
+- OpenCode dialogue reads return the live v2 storage: `message_sql` groups
+  `session_part` rows by message_id instead of querying `session_message`
+  (zero rows on real stores), so every current session's dialogue — and with
+  it the compact/attest/sweep pipeline — works again. (#17)
+
+### Added
+
+- `innen ingest` runs the retention sweep: import, compact, attest and purge
+  in one command; `--dry-run` previews. (#16)
+- Delete adapters for Kilo (shared-database row deletion; the 148 GB store
+  can finally be reclaimed) and Kiro (per-session directory removal). (#16)
+
+### Changed
+
+- Retention summary v3 triage: `in_progress` / `already_cleaned` counts.
+- OpenCode v2 projects the role the store holds: assistant output only — the
+  schema persists no user-role rows, so compact transcripts record assistant
+  turns; user prompts are not part of the store's persistent record.
+
+## [0.23.0] - 2026-12-05 - 2026-12-05
 
 ### Changed
 
