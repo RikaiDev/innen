@@ -8,7 +8,6 @@ pub fn purge(
     source_name: &str,
     session_id: &str,
     source_root: Option<&Path>,
-    retention_days: u64,
     execute: bool,
 ) -> Result<PurgeReceipt, Error> {
     let source = Source::parse(source_name).map_err(|error| Error::Proof(error.to_string()))?;
@@ -19,14 +18,7 @@ pub fn purge(
         .iter()
         .find(|candidate| candidate.id == id)
         .ok_or_else(|| Error::Proof(format!("session not found: {}:{id}", source.as_str())))?;
-    purge_candidate(
-        root,
-        candidate,
-        &candidates,
-        source_root,
-        retention_days,
-        execute,
-    )
+    purge_candidate(root, candidate, &candidates, source_root, execute)
 }
 
 /// Purge one session of an already enumerated store (see [`inventory_of`]).
@@ -35,7 +27,6 @@ pub(super) fn purge_candidate(
     candidate: &Candidate,
     store: &[Candidate],
     source_root: Option<&Path>,
-    retention_days: u64,
     execute: bool,
 ) -> Result<PurgeReceipt, Error> {
     let source = candidate.source;
@@ -51,11 +42,11 @@ pub(super) fn purge_candidate(
         }
     }
     let attempt_id = if execute {
-        Some(record_purge_attempt(root, candidate, retention_days)?)
+        Some(record_purge_attempt(root, candidate)?)
     } else {
         None
     };
-    let assessment = match assess_candidate(root, candidate, retention_days) {
+    let assessment = match assess_candidate(root, candidate) {
         Ok(assessment) => assessment,
         Err(error) => {
             if let Some(id) = attempt_id.as_deref() {
@@ -69,11 +60,8 @@ pub(super) fn purge_candidate(
         // so the refusal reason comes from the triage, not the blocker list.
         let reason = if assessment.already_cleaned {
             "native bundle already removed".to_string()
-        } else if assessment.in_window {
-            format!(
-                "inside the retention window (cutoff {})",
-                assessment.cutoff_utc
-            )
+        } else if assessment.in_progress {
+            "session is still in progress".to_string()
         } else if assessment.blockers.is_empty() {
             "not eligible".to_string()
         } else {

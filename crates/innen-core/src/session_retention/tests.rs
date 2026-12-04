@@ -4,8 +4,8 @@ use super::delete_adapter::{
     antigravity_store_root, delete_candidate, opencode_delete_args, run_delete,
     DELETE_ADAPTER_SOURCES, NO_DELETE_ADAPTER_SOURCES,
 };
-use super::policy::is_trustworthy_modified;
 use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
 use crate::session_retention::types::BLOCKER_NEEDS_COMPRESSION;
 
 const ID: &str = "e3a92b35-4931-427b-9adf-1baa29318ca6";
@@ -70,11 +70,10 @@ fn an_indexed_session_store_loses_its_directory_and_its_index_row() {
         session_id: candidate.id.clone(),
         source: "mcode".to_string(),
         modified: candidate.modified.clone(),
-        cutoff_utc: "2020-02-01T00:00:00Z".to_string(),
         source_bytes: current.bytes,
         source_sha256: current.sha256,
         eligible: true,
-        in_window: false,
+        in_progress: false,
         already_cleaned: false,
         blockers: Vec::new(),
         blocker_codes: Vec::new(),
@@ -171,7 +170,7 @@ fn setup() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
 #[test]
 fn age_and_harvest_are_not_enough_but_exact_attestation_is() {
     let (kb, store, _source) = setup();
-    let before = inventory(kb.path(), Some(Source::Claude), Some(store.path()), 45).unwrap();
+    let before = inventory(kb.path(), Some(Source::Claude), Some(store.path())).unwrap();
     assert_eq!(before.len(), 1);
     assert!(!before[0].eligible);
     assert!(before[0].blockers[0].contains("compression"));
@@ -188,7 +187,7 @@ fn age_and_harvest_are_not_enough_but_exact_attestation_is() {
         true,
     )
     .unwrap();
-    let after = inventory(kb.path(), Some(Source::Claude), Some(store.path()), 45).unwrap();
+    let after = inventory(kb.path(), Some(Source::Claude), Some(store.path())).unwrap();
     assert!(after[0].eligible, "{:?}", after[0].blockers);
 }
 
@@ -205,7 +204,7 @@ fn source_change_invalidates_proof_and_execute_never_deletes_it() {
     )
     .unwrap();
     fs::write(&source, b"changed\n").unwrap();
-    let error = purge(kb.path(), "claude", ID, Some(store.path()), 45, true).unwrap_err();
+    let error = purge(kb.path(), "claude", ID, Some(store.path()), true).unwrap_err();
     assert!(
         error.to_string().contains("retention window") || error.to_string().contains("attestation"),
         "{error}"
@@ -224,7 +223,7 @@ fn source_change_invalidates_proof_and_execute_never_deletes_it() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn open_native_session_is_blocked() {
+fn an_open_session_is_in_progress_and_kept() {
     let (kb, store, source) = setup();
     attest(
         kb.path(),
@@ -236,14 +235,13 @@ fn open_native_session_is_blocked() {
     )
     .unwrap();
     let _open = File::open(source).unwrap();
-    let assessment = inventory(kb.path(), Some(Source::Claude), Some(store.path()), 45)
+    let assessment = inventory(kb.path(), Some(Source::Claude), Some(store.path()))
         .unwrap()
         .pop()
         .unwrap();
+    assert!(assessment.in_progress, "an open session is in progress, not blocked");
     assert!(!assessment.eligible);
-    assert!(assessment
-        .blocker_codes
-        .contains(&BLOCKER_SESSION_ACTIVE.to_string()));
+    assert!(assessment.blocker_codes.is_empty());
 }
 
 #[test]
@@ -382,11 +380,10 @@ fn inventory_summary_is_bounded_and_aggregated() {
         session_id: id.into(),
         source: "codex".into(),
         modified: None,
-        cutoff_utc: String::new(),
         source_bytes: bytes,
         source_sha256: String::new(),
         eligible,
-        in_window: false,
+        in_progress: false,
         already_cleaned: false,
         blockers: if eligible { vec![] } else { vec!["hot".into()] },
         blocker_codes: if eligible {
@@ -454,37 +451,35 @@ fn both_opencode_generations_are_inventoried() {
         assert!(status.success(), "{sql}");
     }
 
-    let assessments = inventory(
-        kb.path(),
-        Some(Source::Opencode),
-        Some(store.path()),
-        DEFAULT_RETENTION_DAYS,
-    )
-    .unwrap();
+    let assessments = inventory(kb.path(), Some(Source::Opencode), Some(store.path())).unwrap();
     assert_eq!(assessments.len(), 2, "both generations are enumerated");
 
     let newgen = assessments
         .iter()
         .find(|a| a.session_id == "ses_newgen")
         .unwrap();
-    assert!(newgen.in_window, "recent v2 session is inside the window");
-    assert!(!newgen.eligible);
-    assert!(newgen.blocker_codes.is_empty());
+    assert_eq!(
+        newgen.blocker_codes,
+        vec![BLOCKER_NEEDS_COMPRESSION.to_string()],
+        "codes: {:?}", newgen.blocker_codes
+    );
 
     let oldgen = assessments
         .iter()
         .find(|a| a.session_id == "ses_oldgen")
         .unwrap();
-    assert!(!oldgen.in_window, "the 90-day-old v1 session is due");
     assert_eq!(
         oldgen.blocker_codes,
-        vec![BLOCKER_NEEDS_COMPRESSION.to_string()]
+        vec![BLOCKER_NEEDS_COMPRESSION.to_string()],
+        "oldgen codes: {:?} blockers: {:?}",
+        oldgen.blocker_codes,
+        oldgen.blockers
     );
     assert!(oldgen.source_bytes > 0, "the v1 bundle covers real rows");
 
     let summary = summarize_inventory(&assessments);
-    assert_eq!(summary.in_window, 1);
-    assert_eq!(summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 1);
+    assert_eq!(summary.in_progress, 0);
+    assert_eq!(summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 2);
     assert_eq!(summary.already_cleaned, 0);
 }
 
@@ -492,23 +487,22 @@ fn both_opencode_generations_are_inventoried() {
 /// the window and a session whose native bundle is already gone are counted
 /// in their own summary fields, never as blocker codes.
 #[test]
-fn in_window_and_already_cleaned_are_counts_not_blockers() {
+fn in_progress_and_already_cleaned_are_counts_not_blockers() {
     let base = |id: &str| Assessment {
         session_id: id.into(),
         source: "opencode".into(),
         modified: Some("2026-12-01 00:00:00+00:00".into()),
-        cutoff_utc: "2026-12-01 00:00:00+00:00".into(),
         source_bytes: 7,
         source_sha256: String::new(),
         eligible: false,
-        in_window: false,
+        in_progress: false,
         already_cleaned: false,
         blockers: vec![],
         blocker_codes: vec![],
         targets: vec![PathBuf::from(format!("/private/{id}"))],
     };
     let mut hot = base("hot");
-    hot.in_window = true;
+    hot.in_progress = true;
     let mut cleaned = base("cleaned");
     cleaned.already_cleaned = true;
     let mut gated = base("gated");
@@ -517,19 +511,13 @@ fn in_window_and_already_cleaned_are_counts_not_blockers() {
 
     let summary = summarize_inventory(&[hot, cleaned, gated]);
     assert_eq!(summary.total, 3);
-    assert_eq!(summary.in_window, 1);
+    assert_eq!(summary.in_progress, 1);
     assert_eq!(summary.already_cleaned, 1);
     assert_eq!(summary.eligible, 0);
     assert_eq!(summary.blocker_codes.len(), 1);
     assert_eq!(summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 1);
     assert!(!summary.blocker_codes.contains_key("inside_retention_window"));
     assert!(!summary.blocker_codes.contains_key("already_cleaned"));
-}
-
-#[test]
-fn placeholder_modified_year_is_not_deletion_evidence() {
-    assert!(!is_trustworthy_modified(Some("0001-01-01 00:00:00+00:00")));
-    assert!(is_trustworthy_modified(Some("2026-01-01T00:00:00Z")));
 }
 
 #[test]
@@ -562,11 +550,10 @@ fn antigravity_delete_removes_bundle_and_summary_row() {
         session_id: ID.into(),
         source: "antigravity".into(),
         modified: candidate.modified.clone(),
-        cutoff_utc: String::new(),
         source_bytes: bundle.bytes,
         source_sha256: bundle.sha256,
         eligible: true,
-        in_window: false,
+        in_progress: false,
         already_cleaned: false,
         blockers: vec![],
         blocker_codes: vec![],
@@ -599,7 +586,6 @@ fn sweep_dry_run_is_bounded_and_does_not_delete() {
         kb.path(),
         Some(Source::Claude),
         Some(store.path()),
-        45,
         false,
     )
     .unwrap();
@@ -618,7 +604,6 @@ fn sweep_compacts_an_unattested_closed_session_then_purges_it() {
         kb.path(),
         Some(Source::Claude),
         Some(store.path()),
-        45,
         false,
     )
     .unwrap();
@@ -629,7 +614,6 @@ fn sweep_compacts_an_unattested_closed_session_then_purges_it() {
         kb.path(),
         Some(Source::Claude),
         Some(store.path()),
-        45,
         true,
     )
     .unwrap();
@@ -742,11 +726,10 @@ fn tool_managed_deletion_refuses_a_source_root_override() {
         session_id: ID.into(),
         source: "codex".into(),
         modified: candidate.modified.clone(),
-        cutoff_utc: String::new(),
         source_bytes: bundle.bytes,
         source_sha256: bundle.sha256,
         eligible: true,
-        in_window: false,
+        in_progress: false,
         already_cleaned: false,
         blockers: vec![],
         blocker_codes: vec![],
@@ -798,7 +781,7 @@ fn codex_parent_with_a_live_subagent_session_is_not_purged() {
     assert_eq!(found.parent_id.as_deref(), Some(PARENT));
 
     // Dry run only: the guard fires before any delete adapter could run.
-    let error = purge(kb.path(), "codex", PARENT, Some(store.path()), 0, false).unwrap_err();
+    let error = purge(kb.path(), "codex", PARENT, Some(store.path()), false).unwrap_err();
     assert!(error.to_string().contains(CHILD), "{error}");
     assert!(child.exists());
 }
@@ -818,7 +801,6 @@ fn sweep_reports_native_files_kept_alive_by_other_hard_links() {
         kb.path(),
         Some(Source::Claude),
         Some(store.path()),
-        45,
         false,
     )
     .unwrap();
@@ -833,7 +815,6 @@ fn sweep_reports_native_files_kept_alive_by_other_hard_links() {
         kb.path(),
         Some(Source::Claude),
         Some(store.path()),
-        45,
         true,
     )
     .unwrap();
@@ -856,7 +837,6 @@ fn sweep_reports_no_hard_links_for_an_unshared_session() {
         kb.path(),
         Some(Source::Claude),
         Some(store.path()),
-        45,
         true,
     )
     .unwrap();
@@ -896,7 +876,7 @@ fn a_session_whose_native_bundle_is_gone_is_not_an_assessment_error() {
         project: None,
         parent_id: None,
     };
-    let assessments = inventory_of(root.path(), &[missing], 0).expect("inventory");
+    let assessments = inventory_of(root.path(), &[missing]).expect("inventory");
     assert_eq!(assessments.len(), 1);
     assert!(
         assessments[0].already_cleaned,
@@ -931,7 +911,7 @@ fn a_real_assessment_failure_still_reports_assessment_error() {
         project: None,
         parent_id: None,
     };
-    let assessments = inventory_of(root.path(), &[candidate], 0).expect("inventory");
+    let assessments = inventory_of(root.path(), &[candidate]).expect("inventory");
     assert_eq!(assessments.len(), 1);
     assert_ne!(
         assessments[0].blocker_codes,

@@ -21,7 +21,6 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -46,20 +45,15 @@ pub use delete_adapter::retention_source_names;
 pub use inventory::{inventory, summarize_inventory};
 pub use purge::purge;
 pub(crate) use store::adapter_for;
-pub use support::cutoff_utc;
 pub use sweep::{sweep, SweepItem, SweepReceipt};
-pub use types::{
-    Assessment, Attestation, Error, InventorySourceSummary, InventorySummary, PurgeReceipt,
-    DEFAULT_RETENTION_DAYS,
-};
+pub use types::{Assessment, Attestation, Error, InventorySourceSummary, InventorySummary, PurgeReceipt};
 
 use inventory::inventory_of;
 use purge::purge_candidate;
 use support::{hard_links, io, load_graph};
 use types::{
     TargetIdentity, BLOCKER_ACTIVITY_UNKNOWN, BLOCKER_ASSESSMENT_ERROR, BLOCKER_ATTESTATION_MISSING,
-    BLOCKER_CHILD_SESSIONS, BLOCKER_KNOWLEDGE_MISSING, BLOCKER_MODIFIED_TIME_UNKNOWN,
-    BLOCKER_SESSION_ACTIVE, SCHEMA,
+    BLOCKER_CHILD_SESSIONS, BLOCKER_KNOWLEDGE_MISSING, SCHEMA,
 };
 
 use activity::{liveness_targets, session_activity, Activity};

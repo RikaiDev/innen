@@ -49,13 +49,12 @@ pub fn sweep(
     root: &Path,
     source: Option<Source>,
     source_root: Option<&Path>,
-    retention_days: u64,
     execute: bool,
 ) -> Result<SweepReceipt, Error> {
     // One enumeration for the whole sweep: it reads the tail of every session.
     let store = find_all_candidates(source, source_root)
         .map_err(|error| Error::Conversation(error.to_string()))?;
-    let assessments = inventory_of(root, &store, retention_days)?;
+    let assessments = inventory_of(root, &store)?;
     let eligible = assessments.iter().filter(|item| item.eligible).count();
     let compactable = assessments
         .iter()
@@ -149,7 +148,7 @@ pub fn sweep(
                 compact_bytes = Some(record.bytes);
                 native_bytes = record.source_bytes;
             }
-            purge_candidate(root, candidate, &store, source_root, retention_days, true).map(|_| ())
+            purge_candidate(root, candidate, &store, source_root, true).map(|_| ())
         })();
         if let Some(bytes) = compact_bytes {
             receipt.compacted += 1;

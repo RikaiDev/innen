@@ -9,9 +9,6 @@ pub(super) struct HarvestArgs {
     /// Emit every coding-session assessment instead of a bounded summary.
     #[arg(long, requires = "coding_sessions")]
     pub(super) coding_session_details: bool,
-    /// Hot-session retention window used by --coding-sessions.
-    #[command(flatten)]
-    pub(super) window: super::retention::RetentionWindow,
     /// Restrict native session inventory to one source.
     #[arg(long, default_value = "auto", value_parser = ["auto", "agy", "antigravity", "claude", "codex", "copilot", "freebuff", "grok", "kilo", "kiro", "mcode", "opencode", "qwen"])]
     pub(super) source: String,
@@ -117,12 +114,7 @@ pub(super) fn cmd_harvest(
                 }
             }
         };
-        match innen_core::session_retention::inventory(
-            root,
-            source,
-            args.source_root.as_deref(),
-            args.window.days(),
-        ) {
+        match innen_core::session_retention::inventory(root, source, args.source_root.as_deref()) {
             Ok(sessions) => {
                 if args.coding_session_details && is_human(format) {
                     println!("source\tsession\tmodified\teligible\tbytes\tblockers");

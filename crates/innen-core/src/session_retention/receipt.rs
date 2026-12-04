@@ -1,8 +1,8 @@
 use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) fn record_purge_attempt(
     root: &Path,
     candidate: &Candidate,
-    retention_days: u64,
 ) -> Result<String, Error> {
     let observed_utc = observed_utc_now();
     let nonce = SystemTime::now()
@@ -25,7 +25,6 @@ pub(super) fn record_purge_attempt(
             "schema": SCHEMA,
             "session_id": candidate.id,
             "source": candidate.source.as_str(),
-            "retention_days": retention_days,
             "status": "started",
             "observed_utc": observed_utc,
         }),

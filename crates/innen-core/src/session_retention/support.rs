@@ -6,14 +6,6 @@ use super::*;
 
 /// Hot-session window boundary: anything modified at or after this instant is
 /// still inside the retention window.
-pub fn cutoff_utc(retention_days: u64) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let cutoff = now.saturating_sub(Duration::from_secs(retention_days.saturating_mul(86_400)));
-    crate::journal::format_utc(cutoff.as_secs())
-}
-
 /// Largest count of *other* hard links among the native files under `targets`,
 /// and the bytes of the files that have any. Another tool that hard-links a
 /// native store keeps those bytes on disk after this path is deleted.

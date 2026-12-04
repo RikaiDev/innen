@@ -34,14 +34,12 @@ pub struct Assessment {
     pub session_id: String,
     pub source: String,
     pub modified: Option<String>,
-    pub cutoff_utc: String,
     pub source_bytes: u64,
     pub source_sha256: String,
     pub eligible: bool,
-    /// Inside the retention window: kept by design. This is not a blocker —
-    /// the window decides when a session becomes due, and only due sessions
-    /// carry blocker codes.
-    pub in_window: bool,
+    /// The session is still in progress (a live handle on its own storage):
+    /// kept by design, never purged. Not a blocker.
+    pub in_progress: bool,
     /// The native bundle is already gone (a previous purge or manual cleanup).
     /// Counted in its own summary field, never as a blocker.
     pub already_cleaned: bool,
@@ -65,13 +63,13 @@ pub struct InventorySummary {
     pub total: usize,
     pub eligible: usize,
     pub eligible_bytes: u64,
-    /// Sessions inside the retention window: kept by design, not blocked.
-    pub in_window: usize,
+    /// Sessions still in progress: kept by design, not blocked.
+    pub in_progress: usize,
     /// Sessions whose native bundle is already gone: an informational count.
     pub already_cleaned: usize,
     pub by_source: BTreeMap<String, InventorySourceSummary>,
-    /// Only real gates on due sessions: compression, attestation, provenance,
-    /// child sessions, live handles, assessment errors.
+    /// Only real gates on harvestable sessions: compression, attestation,
+    /// provenance, child sessions, assessment errors.
     pub blocker_codes: BTreeMap<String, usize>,
 }
 
@@ -105,16 +103,11 @@ pub(super) struct TargetIdentity {
     pub(super) inode: u64,
 }
 
-pub(super) const BLOCKER_MODIFIED_TIME_UNKNOWN: &str = "modified_time_unknown";
 pub(super) const BLOCKER_CHILD_SESSIONS: &str = "child_sessions_present";
 pub(super) const BLOCKER_ATTESTATION_MISSING: &str = "attestation_missing";
 pub(super) const BLOCKER_KNOWLEDGE_MISSING: &str = "knowledge_provenance_missing";
-pub(super) const BLOCKER_SESSION_ACTIVE: &str = "session_active";
 pub(super) const BLOCKER_ACTIVITY_UNKNOWN: &str = "session_activity_unknown";
 pub(super) const BLOCKER_ASSESSMENT_ERROR: &str = "assessment_error";
-/// Session is past retention window but has not been compressed yet.
+/// Session is harvestable but has not been compressed yet.
 /// Compression must run before purge eligibility is granted.
 pub(super) const BLOCKER_NEEDS_COMPRESSION: &str = "needs_compression";
-
-/// Hot-session window, in days, kept before an attested session may be purged.
-pub const DEFAULT_RETENTION_DAYS: u64 = 7;

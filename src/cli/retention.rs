@@ -8,7 +8,7 @@ pub(super) struct RetentionArgs {
 
 #[derive(clap::Subcommand)]
 enum RetentionOp {
-    /// Dry-run inventory with exact blocked reasons (default retention: 7 days).
+    /// Dry-run inventory with per-session triage: in progress, already cleaned, gated, or eligible.
     Plan(PlanArgs),
     /// Record a knowledge-extraction proof for the current native bytes.
     Attest(AttestArgs),
@@ -17,27 +17,6 @@ enum RetentionOp {
     /// Compact closed sessions that lack an extraction, then purge every eligible one;
     /// one failure never stops the sweep.
     Sweep(SweepArgs),
-}
-
-/// Retention window shared by plan, purge, sweep and harvest.
-#[derive(clap::Args)]
-pub(super) struct RetentionWindow {
-    /// Keep sessions modified within this many days (default: 7).
-    #[arg(long, default_value_t = innen_core::session_retention::DEFAULT_RETENTION_DAYS, conflicts_with = "no_retention")]
-    retention_days: u64,
-    /// Keep no hot window (same as --retention-days 0); attestation and live-session gates still apply.
-    #[arg(long)]
-    no_retention: bool,
-}
-
-impl RetentionWindow {
-    pub(super) fn days(&self) -> u64 {
-        if self.no_retention {
-            0
-        } else {
-            self.retention_days
-        }
-    }
 }
 
 /// Source names the retention pipeline accepts.
@@ -73,8 +52,6 @@ struct PlanArgs {
     source: String,
     #[arg(long)]
     source_root: Option<PathBuf>,
-    #[command(flatten)]
-    window: RetentionWindow,
     /// Emit every session assessment. Default output is a bounded summary.
     #[arg(long)]
     details: bool,
@@ -96,8 +73,6 @@ struct AttestArgs {
 struct PurgeArgs {
     #[command(flatten)]
     session: CommonSessionArgs,
-    #[command(flatten)]
-    window: RetentionWindow,
     /// Perform deletion. Without this flag the command is a dry-run proof check.
     #[arg(long)]
     execute: bool,
@@ -109,8 +84,6 @@ struct SweepArgs {
     source: String,
     #[arg(long)]
     source_root: Option<PathBuf>,
-    #[command(flatten)]
-    window: RetentionWindow,
     /// Perform deletion. Without this flag the command reports eligible totals.
     #[arg(long)]
     execute: bool,
@@ -137,7 +110,6 @@ pub(super) fn cmd_retention(root: &std::path::Path, format: &str, args: &Retenti
                     root,
                     source,
                     args.source_root.as_deref(),
-                    args.window.days(),
                 )
                 .and_then(|value| {
                     let output = if args.details {
@@ -172,7 +144,6 @@ pub(super) fn cmd_retention(root: &std::path::Path, format: &str, args: &Retenti
             &args.session.source,
             &args.session.id,
             args.session.source_root.as_deref(),
-            args.window.days(),
             args.execute,
         )
         .and_then(|value| {
@@ -196,7 +167,6 @@ pub(super) fn cmd_retention(root: &std::path::Path, format: &str, args: &Retenti
                     root,
                     source,
                     args.source_root.as_deref(),
-                    args.window.days(),
                     args.execute,
                 )
                 .and_then(|receipt| {
