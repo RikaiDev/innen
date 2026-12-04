@@ -1,6 +1,18 @@
 # Changelog
 
-## [0.22.1] - 2026-12-05
+## [0.23.0] - 2026-12-05
+
+### Changed
+
+- **BREAKING**: the retention window is removed. `--retention-days` and
+  `--no-retention` are gone from plan/sweep/purge/harvest; the only keep-state
+  is a session still in progress (a live handle on its own storage). Every
+  other session flows to compact → attest → purge, because the compact
+  transcript plus knowledge nodes already preserve what the raw conversation
+  meant. Summary schema v3 reports `in_progress` / `already_cleaned` counts;
+  `blocker_codes` carries only real gates on harvestable sessions.
+
+## [0.22.1] - 2026-12-05 - 2026-12-05
 
 ### Fixed
 
