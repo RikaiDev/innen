@@ -19,6 +19,8 @@ pub(super) fn assess_candidate_with_graph(
     let cutoff = cutoff_utc(retention_days);
     let targets = candidate_targets(candidate);
     if !targets.iter().any(|target| target.exists()) {
+        // The native bundle is already gone: the desired end state, not a
+        // failure. Counted in its own summary field, never a blocker.
         return Ok(Assessment {
             session_id: candidate.id.clone(),
             source: candidate.source.as_str().into(),
@@ -27,8 +29,10 @@ pub(super) fn assess_candidate_with_graph(
             source_bytes: 0,
             source_sha256: String::new(),
             eligible: false,
-            blockers: vec!["native bundle already removed".into()],
-            blocker_codes: vec![BLOCKER_ALREADY_CLEANED.into()],
+            in_window: false,
+            already_cleaned: true,
+            blockers: vec![],
+            blocker_codes: vec![],
             targets,
         });
     }
@@ -38,14 +42,25 @@ pub(super) fn assess_candidate_with_graph(
             .as_deref()
             .is_some_and(|modified| modified >= cutoff.as_str())
     {
-        let (message, code) = if !is_trustworthy_modified(candidate.modified.as_deref()) {
-            (
-                "missing trustworthy modified time",
-                BLOCKER_MODIFIED_TIME_UNKNOWN,
-            )
-        } else {
-            ("inside retention window", BLOCKER_RETENTION_WINDOW)
-        };
+        if !is_trustworthy_modified(candidate.modified.as_deref()) {
+            // The age is unknowable, so the session must be treated as due and
+            // gated: deletion never proceeds without a trustworthy clock.
+            return Ok(Assessment {
+                session_id: candidate.id.clone(),
+                source: candidate.source.as_str().into(),
+                modified: candidate.modified.clone(),
+                cutoff_utc: cutoff,
+                source_bytes: measured_bytes(candidate),
+                source_sha256: String::new(),
+                eligible: false,
+                in_window: false,
+                already_cleaned: false,
+                blockers: vec!["missing trustworthy modified time".into()],
+                blocker_codes: vec![BLOCKER_MODIFIED_TIME_UNKNOWN.into()],
+                targets: candidate_targets(candidate),
+            });
+        }
+        // Inside the retention window: kept by design. Not a blocker.
         return Ok(Assessment {
             session_id: candidate.id.clone(),
             source: candidate.source.as_str().into(),
@@ -54,8 +69,10 @@ pub(super) fn assess_candidate_with_graph(
             source_bytes: measured_bytes(candidate),
             source_sha256: String::new(),
             eligible: false,
-            blockers: vec![message.into()],
-            blocker_codes: vec![code.into()],
+            in_window: true,
+            already_cleaned: false,
+            blockers: vec![],
+            blocker_codes: vec![],
             targets: candidate_targets(candidate),
         });
     }
@@ -177,6 +194,8 @@ pub(super) fn assess_candidate_with_graph(
         source_bytes: bundle.bytes,
         source_sha256: bundle.sha256,
         eligible: blockers.is_empty(),
+        in_window: false,
+        already_cleaned: false,
         blockers,
         blocker_codes: blocker_codes
             .into_iter()

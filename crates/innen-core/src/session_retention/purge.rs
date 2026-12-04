@@ -65,7 +65,21 @@ pub(super) fn purge_candidate(
         }
     };
     if !assessment.eligible {
-        let error = Error::Proof(assessment.blockers.join("; "));
+        // In-window and already-cleaned sessions carry no blockers by design,
+        // so the refusal reason comes from the triage, not the blocker list.
+        let reason = if assessment.already_cleaned {
+            "native bundle already removed".to_string()
+        } else if assessment.in_window {
+            format!(
+                "inside the retention window (cutoff {})",
+                assessment.cutoff_utc
+            )
+        } else if assessment.blockers.is_empty() {
+            "not eligible".to_string()
+        } else {
+            assessment.blockers.join("; ")
+        };
+        let error = Error::Proof(reason);
         if let Some(id) = attempt_id.as_deref() {
             record_purge_failure(root, id, candidate, &error.to_string())?;
         }

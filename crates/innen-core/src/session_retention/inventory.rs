@@ -36,6 +36,8 @@ pub(super) fn inventory_of(
                         source_bytes: 0,
                         source_sha256: String::new(),
                         eligible: false,
+                        in_window: false,
+                        already_cleaned: false,
                         blockers: vec![format!("assessment failed: {error}")],
                         blocker_codes: vec![BLOCKER_ASSESSMENT_ERROR.into()],
                         targets: candidate_targets(candidate),
@@ -48,10 +50,12 @@ pub(super) fn inventory_of(
 
 pub fn summarize_inventory(assessments: &[Assessment]) -> InventorySummary {
     let mut summary = InventorySummary {
-        schema: "innen.session-retention-summary.v1",
+        schema: "innen.session-retention-summary.v2",
         total: assessments.len(),
         eligible: 0,
         eligible_bytes: 0,
+        in_window: 0,
+        already_cleaned: 0,
         by_source: BTreeMap::new(),
         blocker_codes: BTreeMap::new(),
     };
@@ -68,6 +72,12 @@ pub fn summarize_inventory(assessments: &[Assessment]) -> InventorySummary {
             summary.eligible_bytes = summary
                 .eligible_bytes
                 .saturating_add(assessment.source_bytes);
+        }
+        if assessment.in_window {
+            summary.in_window += 1;
+        }
+        if assessment.already_cleaned {
+            summary.already_cleaned += 1;
         }
         for code in &assessment.blocker_codes {
             *summary.blocker_codes.entry(code.clone()).or_default() += 1;

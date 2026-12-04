@@ -38,6 +38,13 @@ pub struct Assessment {
     pub source_bytes: u64,
     pub source_sha256: String,
     pub eligible: bool,
+    /// Inside the retention window: kept by design. This is not a blocker —
+    /// the window decides when a session becomes due, and only due sessions
+    /// carry blocker codes.
+    pub in_window: bool,
+    /// The native bundle is already gone (a previous purge or manual cleanup).
+    /// Counted in its own summary field, never as a blocker.
+    pub already_cleaned: bool,
     pub blockers: Vec<String>,
     pub blocker_codes: Vec<String>,
     pub targets: Vec<PathBuf>,
@@ -58,7 +65,13 @@ pub struct InventorySummary {
     pub total: usize,
     pub eligible: usize,
     pub eligible_bytes: u64,
+    /// Sessions inside the retention window: kept by design, not blocked.
+    pub in_window: usize,
+    /// Sessions whose native bundle is already gone: an informational count.
+    pub already_cleaned: usize,
     pub by_source: BTreeMap<String, InventorySourceSummary>,
+    /// Only real gates on due sessions: compression, attestation, provenance,
+    /// child sessions, live handles, assessment errors.
     pub blocker_codes: BTreeMap<String, usize>,
 }
 
@@ -92,7 +105,6 @@ pub(super) struct TargetIdentity {
     pub(super) inode: u64,
 }
 
-pub(super) const BLOCKER_RETENTION_WINDOW: &str = "inside_retention_window";
 pub(super) const BLOCKER_MODIFIED_TIME_UNKNOWN: &str = "modified_time_unknown";
 pub(super) const BLOCKER_CHILD_SESSIONS: &str = "child_sessions_present";
 pub(super) const BLOCKER_ATTESTATION_MISSING: &str = "attestation_missing";
@@ -100,11 +112,6 @@ pub(super) const BLOCKER_KNOWLEDGE_MISSING: &str = "knowledge_provenance_missing
 pub(super) const BLOCKER_SESSION_ACTIVE: &str = "session_active";
 pub(super) const BLOCKER_ACTIVITY_UNKNOWN: &str = "session_activity_unknown";
 pub(super) const BLOCKER_ASSESSMENT_ERROR: &str = "assessment_error";
-/// The native bundle is already gone. This is the desired end state, not a
-/// failure: a summary row can outlive the files it describes after a purge, and
-/// reporting that as an error made every later plan and sweep fail forever on
-/// rows that had nothing left to clean.
-pub(super) const BLOCKER_ALREADY_CLEANED: &str = "already_cleaned";
 /// Session is past retention window but has not been compressed yet.
 /// Compression must run before purge eligibility is granted.
 pub(super) const BLOCKER_NEEDS_COMPRESSION: &str = "needs_compression";

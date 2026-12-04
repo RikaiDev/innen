@@ -74,6 +74,8 @@ fn an_indexed_session_store_loses_its_directory_and_its_index_row() {
         source_bytes: current.bytes,
         source_sha256: current.sha256,
         eligible: true,
+        in_window: false,
+        already_cleaned: false,
         blockers: Vec::new(),
         blocker_codes: Vec::new(),
         targets: vec![transcript.clone()],
@@ -384,23 +386,63 @@ fn inventory_summary_is_bounded_and_aggregated() {
         source_bytes: bytes,
         source_sha256: String::new(),
         eligible,
+        in_window: false,
+        already_cleaned: false,
         blockers: if eligible { vec![] } else { vec!["hot".into()] },
         blocker_codes: if eligible {
             vec![]
         } else {
-            vec![BLOCKER_RETENTION_WINDOW.into()]
+            vec![BLOCKER_NEEDS_COMPRESSION.into()]
         },
         targets: vec![PathBuf::from(format!("/private/{id}"))],
     };
-    let summary = summarize_inventory(&[make("hot", false, 0), make("cold", true, 42)]);
+    let summary = summarize_inventory(&[make("gated", false, 0), make("cold", true, 42)]);
     assert_eq!(summary.total, 2);
     assert_eq!(summary.eligible, 1);
     assert_eq!(summary.eligible_bytes, 42);
     assert_eq!(summary.by_source["codex"].total, 2);
-    assert_eq!(summary.blocker_codes[BLOCKER_RETENTION_WINDOW], 1);
+    assert_eq!(summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 1);
     let json = serde_json::to_string(&summary).unwrap();
     assert!(!json.contains("private/"));
     assert!(!json.contains("session_id"));
+}
+
+/// The retention window is a keep decision, not a blocker: a session inside
+/// the window and a session whose native bundle is already gone are counted
+/// in their own summary fields, never as blocker codes.
+#[test]
+fn in_window_and_already_cleaned_are_counts_not_blockers() {
+    let base = |id: &str| Assessment {
+        session_id: id.into(),
+        source: "opencode".into(),
+        modified: Some("2026-12-01 00:00:00+00:00".into()),
+        cutoff_utc: "2026-12-01 00:00:00+00:00".into(),
+        source_bytes: 7,
+        source_sha256: String::new(),
+        eligible: false,
+        in_window: false,
+        already_cleaned: false,
+        blockers: vec![],
+        blocker_codes: vec![],
+        targets: vec![PathBuf::from(format!("/private/{id}"))],
+    };
+    let mut hot = base("hot");
+    hot.in_window = true;
+    let mut cleaned = base("cleaned");
+    cleaned.already_cleaned = true;
+    let mut gated = base("gated");
+    gated.blocker_codes = vec![BLOCKER_NEEDS_COMPRESSION.into()];
+    gated.blockers = vec!["session needs compression".into()];
+
+    let summary = summarize_inventory(&[hot, cleaned, gated]);
+    assert_eq!(summary.total, 3);
+    assert_eq!(summary.in_window, 1);
+    assert_eq!(summary.already_cleaned, 1);
+    assert_eq!(summary.eligible, 0);
+    assert_eq!(summary.blocker_codes.len(), 1);
+    assert_eq!(summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 1);
+    assert!(!summary.blocker_codes.contains_key("inside_retention_window"));
+    assert!(!summary.blocker_codes.contains_key("already_cleaned"));
 }
 
 #[test]
@@ -443,6 +485,8 @@ fn antigravity_delete_removes_bundle_and_summary_row() {
         source_bytes: bundle.bytes,
         source_sha256: bundle.sha256,
         eligible: true,
+        in_window: false,
+        already_cleaned: false,
         blockers: vec![],
         blocker_codes: vec![],
         targets: bundle.targets,
@@ -621,6 +665,8 @@ fn tool_managed_deletion_refuses_a_source_root_override() {
         source_bytes: bundle.bytes,
         source_sha256: bundle.sha256,
         eligible: true,
+        in_window: false,
+        already_cleaned: false,
         blockers: vec![],
         blocker_codes: vec![],
         targets: bundle.targets,
@@ -771,12 +817,13 @@ fn a_session_whose_native_bundle_is_gone_is_not_an_assessment_error() {
     };
     let assessments = inventory_of(root.path(), &[missing], 0).expect("inventory");
     assert_eq!(assessments.len(), 1);
-    assert_eq!(
-        assessments[0].blocker_codes,
-        vec!["already_cleaned".to_string()],
+    assert!(
+        assessments[0].already_cleaned,
         "a missing bundle is the desired end state, not a failure: {:?}",
-        assessments[0].blockers
+        assessments[0]
     );
+    assert!(assessments[0].blocker_codes.is_empty());
+    assert!(!assessments[0].eligible);
     assert!(!assessments[0].eligible);
     assert!(
         assessments[0].targets.iter().all(|t| !t.exists()),
