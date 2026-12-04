@@ -5,3 +5,4 @@
 /.research-project.json
 /.codex/hooks.json
 __pycache__/
+.DS_Store
