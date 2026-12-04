@@ -101,7 +101,7 @@ pub(crate) fn export_session_rows(path: &Path, id: &str) -> Result<Vec<Value>, R
             "session_v2" => sqlite(
                 &path,
                 &format!(
-                    "SELECT json_object('id',p.id,'message_id',p.message_id,'ordinal',p.ordinal,'type',p.type,'data',p.data) FROM session_part p WHERE p.session_id='{id}' ORDER BY p.message_id,p.ordinal"
+                    "SELECT json_object('message_id',p.message_id,'ordinal',p.ordinal,'type',p.type,'time_created',datetime(p.time_created/1000,'unixepoch'),'data',p.data) FROM session_part p WHERE p.session_id='{id}' ORDER BY p.message_id,p.ordinal"
                 ),
             )?,
             _ => sqlite(
@@ -293,12 +293,12 @@ mod opencode_schema_tests {
         create(
             &db,
             "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER,time_updated INTEGER);\
-             CREATE TABLE session_part(id TEXT PRIMARY KEY,message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,data TEXT);\
+             CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,time_created INTEGER,data TEXT);\
              CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER,time_updated INTEGER);\
              CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);\
              CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);\
              INSERT INTO session_v2 VALUES('ses_new','/tmp/p',100,200);\
-             INSERT INTO session_part VALUES('p1','m1','ses_new',1,'text','{\"type\":\"text\",\"text\":\"new-era\"}');\
+             INSERT INTO session_part VALUES('m1','ses_new',1,'text',150,'{\"type\":\"text\",\"text\":\"new-era\"}');\
              INSERT INTO session VALUES('ses_old','/tmp/p',10,20);\
              INSERT INTO message VALUES('mo1','ses_old',10,'{\"role\":\"user\"}');\
              INSERT INTO part VALUES('po1','mo1',10,'{\"type\":\"text\",\"text\":\"old-era\"}');",

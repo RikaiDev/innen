@@ -417,7 +417,7 @@ fn both_opencode_generations_are_inventoried() {
     let db = store.path().join("opencode.db");
     for sql in [
         "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);",
-        "CREATE TABLE session_part(id TEXT PRIMARY KEY,message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,data TEXT);",
+        "CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type INTEGER,time_created INTEGER,data TEXT);",
         "CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER,time_updated INTEGER);",
         "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);",
         "CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);",
@@ -437,7 +437,7 @@ fn both_opencode_generations_are_inventoried() {
             now_ms - day_ms,
             now_ms - day_ms
         ),
-        "INSERT INTO session_part VALUES('p1','m1','ses_newgen',1,'text','{\"type\":\"text\",\"text\":\"new generation\"}');".to_string(),
+        "INSERT INTO session_part VALUES('m1','ses_newgen',1,'text',150,'{\"type\":\"text\",\"text\":\"new generation\"}');".to_string(),
         // v1 session: last touched 90 days ago, past the window.
         format!(
             "INSERT INTO session VALUES('ses_oldgen','/tmp/p',{},{});",
