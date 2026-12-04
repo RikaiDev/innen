@@ -218,10 +218,11 @@ pub fn find_all_candidates(
             continue;
         }
         // One adapter per storage layout: generation and schema evolution are
-        // the adapter's concern, never a match here.
-        let adapter = crate::session_retention::adapter_for(source)
-            .ok_or_else(|| ReadError(format!("no store adapter for {}", source.as_str())))?;
-        candidates.extend(adapter.candidates(source, &root)?);
+        // the adapter's concern, never a match here. Sources without a native
+        // session store contribute no candidates.
+        if let Some(adapter) = crate::session_retention::adapter_for(source) {
+            candidates.extend(adapter.candidates(source, &root)?);
+        }
     }
 
     Ok(deduplicate_candidates(candidates))
