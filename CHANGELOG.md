@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.22.1] - 2026-12-05
+
+### Fixed
+
+- Sources without a native session scan (gemini/cursor/vscode/freebuff) no
+  longer turn the whole retention inventory into a hard error; they contribute
+  no candidates, like the pre-adapter match did.
+- The OpenCode v2 retention export reads `session_part` without an `id`
+  column: the live schema keys on (message_id, ordinal) and carries
+  `time_created`. The previous export parsed every v2 session with parts as an
+  assessment error (808 rows on the reference store); fixtures now mirror the
+  real schema.
+
 ## [0.22.0] - 2026-12-04
 
 ### Fixed
