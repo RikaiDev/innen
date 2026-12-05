@@ -46,17 +46,21 @@ pub use inventory::{inventory, summarize_inventory};
 pub use purge::purge;
 pub(crate) use store::adapter_for;
 pub use sweep::{sweep, SweepItem, SweepReceipt};
-pub use types::{Assessment, Attestation, Error, InventorySourceSummary, InventorySummary, PurgeReceipt};
+pub use types::{
+    Assessment, Attestation, Error, InventorySourceSummary, InventorySummary, PurgeReceipt,
+};
 
 use inventory::inventory_of;
 use purge::purge_candidate;
 use support::{hard_links, io, load_graph};
 use types::{
-    TargetIdentity, BLOCKER_ACTIVITY_UNKNOWN, BLOCKER_ASSESSMENT_ERROR, BLOCKER_ATTESTATION_MISSING,
-    BLOCKER_CHILD_SESSIONS, BLOCKER_KNOWLEDGE_MISSING, SCHEMA,
+    TargetIdentity, BLOCKER_ACTIVITY_UNKNOWN, BLOCKER_ASSESSMENT_ERROR,
+    BLOCKER_ATTESTATION_MISSING, BLOCKER_CHILD_SESSIONS, BLOCKER_KNOWLEDGE_MISSING, SCHEMA,
 };
 
-use activity::{liveness_targets, session_activity, Activity};
+#[cfg(test)]
+use activity::session_activity;
+use activity::{assess_activity, Activity};
 use archive::{bundle, candidate_targets, find_candidate, measured_bytes};
 use compact::compact_and_attest;
 use delete_adapter::delete_candidate;

@@ -48,15 +48,27 @@ fn has_table(path: &Path, table: &str) -> Result<bool, ReadError> {
 /// table and the role inside `message.data`.
 fn message_sql(path: &Path, id: &str, paging: &str) -> Result<String, ReadError> {
     // Indexed session query only: never dump the multi-GB database.
-    if has_table(path, "session_part")? {
+    if has_table(path, "session_message")? {
+        // Generation 2 spine: session_message holds EVERY message with its
+        // real role — user input included. The previous part-only reader
+        // never read this table (user input is absent from session_part), so
+        // every projected dialogue and every compact was user-less. Assistant
+        // content prefers session_part, which persists output per
+        // (message_id, ordinal); a message without parts falls back to inline
+        // text so stores whose parts were never written stay readable.
+        Ok(format!(
+            "SELECT json_object('id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',CASE WHEN m.type='user' THEN json(json_array(json_object('type','text','text',json_extract(m.data,'$.text')))) ELSE COALESCE(NULLIF((SELECT json(json_group_array(json(p.data) ORDER BY p.ordinal)) FROM session_part p WHERE p.message_id=m.id),'[]'),json(json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary')))))) END) FROM session_message m WHERE m.session_id='{id}' ORDER BY m.seq{paging}"
+        ))
+    } else if has_table(path, "session_part")? {
+        // Assistant-only fallback for stores that persist parts without the
+        // message spine: the part rows carry no role, so the group is
+        // projected with the role the store actually holds.
         Ok(format!(
             "SELECT json_object('id',p.message_id,'message',json_object('role','assistant'),'parts',json(json_group_array(json(p.data) ORDER BY p.ordinal))) FROM session_part p WHERE p.session_id='{id}' GROUP BY p.message_id ORDER BY p.message_id{paging}"
         ))
-    } else if has_table(path, "session_message")? {
-        Ok(format!(
-            "SELECT json_object('id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',json(COALESCE(json_extract(m.data,'$.content'),json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary'))))))) FROM session_message m WHERE m.session_id='{id}' ORDER BY m.seq{paging}"
-        ))
     } else {
+        // Generation 1: messages in `message` with parts in the sibling
+        // `part` table and the role inside `message.data`.
         Ok(format!(
             "SELECT json_object('id',m.id,'message',json(m.data),'parts',json((SELECT json_group_array(json(p.data)) FROM (SELECT data FROM part WHERE message_id=m.id ORDER BY time_created,id) p))) FROM message m WHERE m.session_id='{id}' ORDER BY m.time_created,m.id{paging}"
         ))
@@ -108,12 +120,27 @@ pub(crate) fn export_session_rows(path: &Path, id: &str) -> Result<Vec<Value>, R
             continue;
         }
         let parts = match table {
-            "session_v2" => sqlite(
-                &path,
-                &format!(
-                    "SELECT json_object('message_id',p.message_id,'ordinal',p.ordinal,'type',p.type,'time_created',datetime(p.time_created/1000,'unixepoch'),'data',json(p.data)) FROM session_part p WHERE p.session_id='{id}' ORDER BY p.message_id,p.ordinal"
-                ),
-            )?,
+            "session_v2" => {
+                let parts = sqlite(
+                    &path,
+                    &format!(
+                        "SELECT json_object('message_id',p.message_id,'ordinal',p.ordinal,'type',p.type,'time_created',datetime(p.time_created/1000,'unixepoch'),'data',json(p.data)) FROM session_part p WHERE p.session_id='{id}' ORDER BY p.message_id,p.ordinal"
+                    ),
+                )?;
+                // The message spine carries every role — export it with the
+                // parts so the attested digest covers user input too. The
+                // 2026-12-05 digest covered assistant output only, which let a
+                // user-less compact attest as complete.
+                let messages = sqlite(
+                    &path,
+                    &format!(
+                        "SELECT json_object('id',m.id,'type',m.type,'seq',m.seq,'time_created',datetime(m.time_created/1000,'unixepoch'),'data',json(m.data)) FROM session_message m WHERE m.session_id='{id}' ORDER BY m.seq"
+                    ),
+                )?;
+                let mut exported = messages;
+                exported.extend(parts);
+                exported
+            }
             _ => sqlite(
                 &path,
                 &format!(
@@ -127,6 +154,42 @@ pub(crate) fn export_session_rows(path: &Path, id: &str) -> Result<Vec<Value>, R
         return Ok(rows.into_iter().chain(parts).collect());
     }
     Ok(Vec::new())
+}
+
+/// How many user messages the store itself holds for one session: the floor
+/// the compaction coverage gate compares the extracted dialogue against. The
+/// 2026-12-05 reader regression hid every user message while the store held
+/// 56; the gate turns that regression into a refused compact instead of a
+/// destroyed session. Only messages with extractable text count, matching
+/// what the reader can project.
+pub(crate) fn native_user_message_count(path: &Path, id: &str) -> Result<Option<u64>, ReadError> {
+    let path = database_path(path);
+    if has_table(&path, "session_message")? {
+        let rows = sqlite(
+            &path,
+            &format!(
+                "SELECT json_object('n',count(*)) FROM session_message WHERE session_id='{id}' AND type='user' AND json_extract(data,'$.text') IS NOT NULL AND json_extract(data,'$.text') <> ''"
+            ),
+        )?;
+        Ok(Some(count_of(&rows)))
+    } else if has_table(&path, "message")? {
+        let rows = sqlite(
+            &path,
+            &format!(
+                "SELECT json_object('n',count(*)) FROM message WHERE session_id='{id}' AND json_extract(data,'$.role')='user'"
+            ),
+        )?;
+        Ok(Some(count_of(&rows)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn count_of(rows: &[Value]) -> u64 {
+    rows.first()
+        .and_then(|row| row.get("n"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as u64
 }
 
 pub(crate) fn database_child_sessions(path: &Path, id: &str) -> Result<Vec<String>, ReadError> {
@@ -228,11 +291,27 @@ mod opencode_schema_tests {
         let page =
             crate::conversation::read(Some(&db), "opencode", "ses_v2only", "dialogue", 0, 20)
                 .unwrap();
-        assert_eq!(page.records.len(), 2, "three part groups, all assistant dialogue");
+        assert_eq!(
+            page.records.len(),
+            3,
+            "every part group with content survives"
+        );
         assert_eq!(page.records[0].event["role"], "assistant");
         assert_eq!(page.records[0].event["content"], "岡山的問題");
         assert_eq!(page.records[1].event["role"], "assistant");
-        assert_eq!(page.records[1].event["content"], "已上架");
+        let reasoning_plus_text = page.records[1].event["content"].as_str().unwrap();
+        assert!(
+            reasoning_plus_text.starts_with("[reasoning] ")
+                && reasoning_plus_text.ends_with("已上架"),
+            "reasoning stays attached to its answer: {reasoning_plus_text}"
+        );
+        assert!(
+            page.records[2].event["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[tool] "),
+            "tool calls stay in the dialogue record"
+        );
 
         let events =
             crate::conversation::read(Some(&db), "opencode", "ses_v2only", "events", 0, 3).unwrap();
@@ -245,6 +324,43 @@ mod opencode_schema_tests {
         assert_eq!(
             database_child_sessions(&db, "ses_parent").unwrap(),
             vec!["ses_v2only".to_string()]
+        );
+        assert_eq!(fs::read(&db).unwrap(), before, "reads must not mutate");
+    }
+
+    #[test]
+    fn v2_message_spine_reads_user_messages_with_real_roles() {
+        // The live OpenCode layout since the storage split: session_message
+        // holds EVERY message with its real role — user input included; user
+        // input is absent from session_part. The 2026-12-05 reader regression
+        // read parts only, so every projected dialogue and compact was
+        // user-less while the store held the user's words.
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("opencode.db");
+        create(
+            &db,
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+              CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);\
+              CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,time_created INTEGER,data TEXT);\
+              INSERT INTO session_v2 VALUES('ses_live',NULL,'/tmp/p',10,20);\
+              INSERT INTO session_message VALUES('m1','ses_live','user',1,100,100,'{\"time\":{\"created\":100},\"text\":\"請看一下柏守學長的群組\"}');\
+              INSERT INTO session_message VALUES('m2','ses_live','assistant',2,110,110,'{\"time\":{\"created\":110}}');\
+              INSERT INTO session_part VALUES('m2','ses_live',0,'text',110,'{\"type\":\"text\",\"text\":\"找到了，雲端硬碟在這裡\"}');",
+        );
+        let before = fs::read(&db).unwrap();
+
+        let page = crate::conversation::read(Some(&db), "opencode", "ses_live", "dialogue", 0, 20)
+            .unwrap();
+        assert_eq!(page.records.len(), 2, "user and assistant both project");
+        assert_eq!(page.records[0].event["role"], "user");
+        assert_eq!(page.records[0].event["content"], "請看一下柏守學長的群組");
+        assert_eq!(page.records[1].event["role"], "assistant");
+        assert_eq!(page.records[1].event["content"], "找到了，雲端硬碟在這裡");
+
+        assert_eq!(
+            native_user_message_count(&db, "ses_live").unwrap(),
+            Some(1),
+            "the store-side user floor sees the user message"
         );
         assert_eq!(fs::read(&db).unwrap(), before, "reads must not mutate");
     }

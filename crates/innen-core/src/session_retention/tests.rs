@@ -5,8 +5,8 @@ use super::delete_adapter::{
     DELETE_ADAPTER_SOURCES, NO_DELETE_ADAPTER_SOURCES,
 };
 use super::*;
-use std::time::{SystemTime, UNIX_EPOCH};
 use crate::session_retention::types::BLOCKER_NEEDS_COMPRESSION;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const ID: &str = "e3a92b35-4931-427b-9adf-1baa29318ca6";
 
@@ -51,10 +51,14 @@ fn an_indexed_session_store_loses_its_directory_and_its_index_row() {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    sql("CREATE TABLE local_runtime_sessions (session_id TEXT PRIMARY KEY);");
+    sql(
+        "CREATE TABLE local_runtime_sessions (session_id TEXT PRIMARY KEY, updated_at_ms INTEGER);",
+    );
     sql("CREATE TABLE local_runtime_messages (session_id TEXT);");
     sql("CREATE TABLE local_runtime_message_rows (session_id TEXT);");
-    sql("INSERT INTO local_runtime_sessions (session_id) VALUES ('mvs_test');");
+    // The session's last write is far outside the recency window, so the
+    // data-based liveness check reports it idle and the delete proceeds.
+    sql("INSERT INTO local_runtime_sessions (session_id, updated_at_ms) VALUES ('mvs_test', 1577836800000);");
     sql("INSERT INTO local_runtime_messages (session_id) VALUES ('mvs_test');");
 
     let candidate = Candidate {
@@ -107,23 +111,31 @@ fn an_indexed_session_store_loses_its_directory_and_its_index_row() {
     );
 }
 
-/// A shared session store must not block its whole source.
-/// The handle is held by every client of every session, so the open-handle
-/// check blocks the whole source while the tool runs and proves nothing about
-/// one session.
-/// The per-session digest carries that signal, and the opencode delete must
-/// stay off the background service that holds the shared database open.
+/// A shared session store has no per-session handle to inspect, so its
+/// liveness is decided from the store's own data, and every unverifiable case
+/// lands on `Unknown`, which blocks the sweep. The 2026-12-05 sweep classified
+/// every shared-store session as idle and purged 339 live mcode plus 275
+/// opencode sessions.
 #[test]
-fn a_shared_session_database_does_not_decide_whether_one_session_is_live() {
-    let shared = vec![PathBuf::from("/tmp/opencode.db")];
+fn an_unverifiable_shared_store_session_is_never_reported_sweepable() {
+    let candidate = Candidate {
+        id: "ses_abc".into(),
+        source: Source::Opencode,
+        modified: None,
+        path: std::env::temp_dir().join("innen-missing-opencode-store"),
+        project: None,
+        parent_id: None,
+    };
     assert!(
-        liveness_targets(Source::Opencode, &shared).is_empty(),
-        "the shared database handle cannot prove that one session is live"
+        matches!(
+            assess_activity(&candidate, &[PathBuf::from("/tmp/opencode.db")]),
+            Activity::Unknown(_)
+        ),
+        "a missing shared store is unverifiable, never idle"
     );
-    assert_eq!(liveness_targets(Source::Claude, &shared), shared);
     assert!(
-        matches!(session_activity(&[]), Activity::Idle),
-        "no session-specific target means no open-handle verdict"
+        matches!(session_activity(&[]), Activity::Unknown(_)),
+        "no session-specific target is unverifiable, never idle"
     );
     assert_eq!(
         opencode_delete_args("ses_abc"),
@@ -239,7 +251,10 @@ fn an_open_session_is_in_progress_and_kept() {
         .unwrap()
         .pop()
         .unwrap();
-    assert!(assessment.in_progress, "an open session is in progress, not blocked");
+    assert!(
+        assessment.in_progress,
+        "an open session is in progress, not blocked"
+    );
     assert!(!assessment.eligible);
     assert!(assessment.blocker_codes.is_empty());
 }
@@ -405,8 +420,9 @@ fn inventory_summary_is_bounded_and_aggregated() {
 }
 
 /// Both OpenCode generations are inventoried from one store: the recent v2
-/// session is inside the window, a v1 session from before the app's storage
-/// migration ages out into the compression gate. No generation is invisible.
+/// session is inside the recency window and counts as in progress, a v1
+/// session from before the app's storage migration goes to the compression
+/// gate. No generation is invisible.
 #[test]
 fn both_opencode_generations_are_inventoried() {
     let kb = tempfile::tempdir().unwrap();
@@ -447,7 +463,11 @@ fn both_opencode_generations_are_inventoried() {
         ),
     ];
     for sql in sqls {
-        let status = std::process::Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+        let status = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(&sql)
+            .status()
+            .unwrap();
         assert!(status.success(), "{sql}");
     }
 
@@ -458,10 +478,10 @@ fn both_opencode_generations_are_inventoried() {
         .iter()
         .find(|a| a.session_id == "ses_newgen")
         .unwrap();
-    assert_eq!(
-        newgen.blocker_codes,
-        vec![BLOCKER_NEEDS_COMPRESSION.to_string()],
-        "codes: {:?}", newgen.blocker_codes
+    assert!(
+        newgen.in_progress && !newgen.eligible && newgen.blockers.is_empty(),
+        "a session written inside the recency window is kept as in progress: {:?}",
+        newgen
     );
 
     let oldgen = assessments
@@ -478,8 +498,14 @@ fn both_opencode_generations_are_inventoried() {
     assert!(oldgen.source_bytes > 0, "the v1 bundle covers real rows");
 
     let summary = summarize_inventory(&assessments);
-    assert_eq!(summary.in_progress, 0);
-    assert_eq!(summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 2);
+    assert_eq!(
+        summary.in_progress, 1,
+        "the recent v2 session is in progress"
+    );
+    assert_eq!(
+        summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 1,
+        "only the aged-out v1 session is gated"
+    );
     assert_eq!(summary.already_cleaned, 0);
 }
 
@@ -516,7 +542,9 @@ fn in_progress_and_already_cleaned_are_counts_not_blockers() {
     assert_eq!(summary.eligible, 0);
     assert_eq!(summary.blocker_codes.len(), 1);
     assert_eq!(summary.blocker_codes[BLOCKER_NEEDS_COMPRESSION], 1);
-    assert!(!summary.blocker_codes.contains_key("inside_retention_window"));
+    assert!(!summary
+        .blocker_codes
+        .contains_key("inside_retention_window"));
     assert!(!summary.blocker_codes.contains_key("already_cleaned"));
 }
 
@@ -582,13 +610,7 @@ fn sweep_dry_run_is_bounded_and_does_not_delete() {
         true,
     )
     .unwrap();
-    let receipt = sweep(
-        kb.path(),
-        Some(Source::Claude),
-        Some(store.path()),
-        false,
-    )
-    .unwrap();
+    let receipt = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false).unwrap();
     assert_eq!(receipt.total, 1);
     assert_eq!(receipt.eligible, 1);
     assert_eq!(receipt.removed, 0);
@@ -600,23 +622,11 @@ fn sweep_dry_run_is_bounded_and_does_not_delete() {
 #[test]
 fn sweep_compacts_an_unattested_closed_session_then_purges_it() {
     let (kb, store, source) = setup();
-    let dry = sweep(
-        kb.path(),
-        Some(Source::Claude),
-        Some(store.path()),
-        false,
-    )
-    .unwrap();
+    let dry = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false).unwrap();
     assert_eq!((dry.eligible, dry.compactable, dry.removed), (0, 1, 0));
     assert!(source.exists(), "a dry run never deletes");
 
-    let run = sweep(
-        kb.path(),
-        Some(Source::Claude),
-        Some(store.path()),
-        true,
-    )
-    .unwrap();
+    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true).unwrap();
     assert_eq!(
         (run.compacted, run.removed, run.failed),
         (1, 1, 0),
@@ -797,13 +807,7 @@ fn sweep_reports_native_files_kept_alive_by_other_hard_links() {
     fs::hard_link(&source, &mirror).unwrap();
     let bytes = fs::metadata(&source).unwrap().len();
 
-    let dry = sweep(
-        kb.path(),
-        Some(Source::Claude),
-        Some(store.path()),
-        false,
-    )
-    .unwrap();
+    let dry = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false).unwrap();
     assert_eq!((dry.hard_linked, dry.hard_linked_bytes), (1, bytes));
     assert!(dry.items[0]
         .detail
@@ -811,13 +815,7 @@ fn sweep_reports_native_files_kept_alive_by_other_hard_links() {
         .unwrap()
         .contains("hard link"));
 
-    let run = sweep(
-        kb.path(),
-        Some(Source::Claude),
-        Some(store.path()),
-        true,
-    )
-    .unwrap();
+    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true).unwrap();
     assert_eq!(
         (run.removed, run.hard_linked, run.hard_linked_bytes),
         (1, 1, bytes)
@@ -833,13 +831,7 @@ fn sweep_reports_native_files_kept_alive_by_other_hard_links() {
 #[test]
 fn sweep_reports_no_hard_links_for_an_unshared_session() {
     let (kb, store, _source) = setup();
-    let run = sweep(
-        kb.path(),
-        Some(Source::Claude),
-        Some(store.path()),
-        true,
-    )
-    .unwrap();
+    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true).unwrap();
     assert_eq!(
         (run.removed, run.hard_linked, run.hard_linked_bytes),
         (1, 0, 0)
@@ -939,7 +931,11 @@ fn kilo_delete_removes_rows_and_keeps_the_shared_db() {
         "INSERT INTO message VALUES('m2','ses_keep','{}');",
         "INSERT INTO part VALUES('p2','ses_keep','m2','{}');",
     ] {
-        let status = std::process::Command::new("sqlite3").arg(&db).arg(sql).status().unwrap();
+        let status = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(sql)
+            .status()
+            .unwrap();
         assert!(status.success(), "{sql}");
     }
     let candidate = Candidate {
@@ -953,15 +949,38 @@ fn kilo_delete_removes_rows_and_keeps_the_shared_db() {
     delete_shared_db_session(&candidate).unwrap();
 
     let count = |sql: &str| -> i64 {
-        let out = std::process::Command::new("sqlite3").arg(&db).arg(sql).output().unwrap();
+        let out = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(sql)
+            .output()
+            .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
     };
-    assert_eq!(count("SELECT count(*) FROM session"), 1, "the other session stays");
-    assert_eq!(count("SELECT count(*) FROM session WHERE id='ses_target'"), 0);
-    assert_eq!(count("SELECT count(*) FROM message WHERE session_id='ses_target'"), 0);
-    assert_eq!(count("SELECT count(*) FROM part WHERE session_id='ses_target'"), 0);
-    assert_eq!(count("SELECT count(*) FROM todo WHERE session_id='ses_target'"), 0);
-    assert_eq!(count("SELECT count(*) FROM message WHERE session_id='ses_keep'"), 1);
+    assert_eq!(
+        count("SELECT count(*) FROM session"),
+        1,
+        "the other session stays"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM session WHERE id='ses_target'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM message WHERE session_id='ses_target'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM part WHERE session_id='ses_target'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM todo WHERE session_id='ses_target'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM message WHERE session_id='ses_keep'"),
+        1
+    );
     assert!(db.exists(), "the shared database file stays");
 }
 

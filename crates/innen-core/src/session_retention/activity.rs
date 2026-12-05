@@ -1,14 +1,162 @@
 use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub(super) enum Activity {
     Idle,
     Active,
     Unknown(String),
 }
 
+/// How long a shared-store session's last write keeps counting as "still in
+/// progress" without any stronger live signal. The window is deliberately
+/// generous: a false "active" only delays a purge, while a false "idle"
+/// destroyed live sessions in the 2026-12-05 sweep.
+pub(super) const SHARED_STORE_ACTIVE_WINDOW_MS: i64 = 48 * 60 * 60 * 1000;
+
+/// Whether one session is still in progress, before any other gate.
+///
+/// Shared single-database stores (opencode, kilo, mcode) have no per-session
+/// file handle to inspect: every client of every session holds the same store
+/// file, so a handle scan cannot tell "this session is being written" from
+/// "the tool happens to be running". Their liveness comes from the store's own
+/// data instead — an unexpired runtime lease, or a write inside the recency
+/// window. Every measurement failure lands on `Unknown`, which the policy
+/// turns into a blocker: an unverifiable session is never swept.
+pub(super) fn assess_activity(candidate: &Candidate, targets: &[PathBuf]) -> Activity {
+    match candidate.source {
+        Source::Opencode | Source::Kilo | Source::Mcode => shared_store_activity(candidate),
+        _ => session_activity(targets),
+    }
+}
+
+fn shared_store_activity(candidate: &Candidate) -> Activity {
+    let now_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_millis() as i64,
+        Err(_) => return Activity::Unknown("system clock is before the unix epoch".into()),
+    };
+    let db = match shared_store_db(candidate) {
+        Some(db) => db,
+        None => {
+            return Activity::Unknown(format!(
+                "shared store database not found for {} session {}",
+                candidate.source.as_str(),
+                candidate.id
+            ))
+        }
+    };
+    let id = candidate.id.as_str();
+    // Exact signal first: mcode holds an unexpired turn lease per live
+    // session, which proves work is happening right now.
+    match lease_is_live(&db, id, now_ms) {
+        Ok(true) => return Activity::Active,
+        Ok(false) => {}
+        Err(detail) => return Activity::Unknown(detail),
+    }
+    // Then recency: a write inside the window means the session may still be
+    // in use even though no lease is held between operations.
+    match last_write_ms(&db, candidate.source, id) {
+        Ok(Some(updated)) if now_ms - updated < SHARED_STORE_ACTIVE_WINDOW_MS => Activity::Active,
+        Ok(_) => Activity::Idle,
+        Err(detail) => Activity::Unknown(detail),
+    }
+}
+
+/// The shared database file that holds one candidate's rows.
+fn shared_store_db(candidate: &Candidate) -> Option<PathBuf> {
+    match candidate.source {
+        Source::Opencode => Some(if candidate.path.is_dir() {
+            candidate.path.join("opencode.db")
+        } else {
+            candidate.path.clone()
+        }),
+        Source::Kilo => Some(if candidate.path.is_dir() {
+            candidate.path.join("kilo.db")
+        } else {
+            candidate.path.clone()
+        }),
+        Source::Mcode => candidate.path.ancestors().take(8).find_map(|dir| {
+            let nested = dir.join("sqlite").join("runtime-state.sqlite");
+            if nested.exists() {
+                return Some(nested);
+            }
+            let direct = dir.join("runtime-state.sqlite");
+            direct.exists().then_some(direct)
+        }),
+        _ => None,
+    }
+}
+
+/// An unexpired lease on this session proves it is live. mcode-only; other
+/// shared stores have no lease table, and a missing table means "no leases".
+fn lease_is_live(db: &Path, id: &str, now_ms: i64) -> Result<bool, String> {
+    let sql = format!(
+        "SELECT json_object('n',count(*)) FROM local_runtime_session_locks \
+         WHERE session_id='{id}' AND expires_at_ms > {now_ms}"
+    );
+    let rows = match crate::conversation::sources::sqlite(db, &sql) {
+        Ok(rows) => rows,
+        Err(error) => {
+            let text = error.to_string();
+            if text.contains("no such table") {
+                return Ok(false);
+            }
+            return Err(text);
+        }
+    };
+    let count = rows
+        .first()
+        .and_then(|row| row.get("n"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    Ok(count > 0)
+}
+
+/// The newest per-session write timestamp the store records, if any. Tables
+/// from storage generations absent from this store are skipped; other read
+/// failures are errors, never "idle".
+fn last_write_ms(db: &Path, source: Source, id: &str) -> Result<Option<i64>, String> {
+    let queries: &[&str] = match source {
+        Source::Opencode => &[
+            "SELECT json_object('t',max(time_updated)) FROM session_v2 WHERE id='{id}'",
+            "SELECT json_object('t',max(time_updated)) FROM session WHERE id='{id}'",
+        ],
+        Source::Kilo => &["SELECT json_object('t',max(time_updated)) FROM session WHERE id='{id}'"],
+        Source::Mcode => &[
+            "SELECT json_object('t',max(updated_at_ms)) FROM local_runtime_sessions WHERE session_id='{id}'",
+        ],
+        _ => &[],
+    };
+    let mut latest: Option<i64> = None;
+    for template in queries {
+        let sql = template.replace("{id}", id);
+        let rows = match crate::conversation::sources::sqlite(db, &sql) {
+            Ok(rows) => rows,
+            Err(error) => {
+                let text = error.to_string();
+                if text.contains("no such table") {
+                    continue;
+                }
+                return Err(text);
+            }
+        };
+        if let Some(t) = rows
+            .first()
+            .and_then(|row| row.get("t"))
+            .and_then(serde_json::Value::as_i64)
+        {
+            latest = Some(latest.map_or(t, |prev| prev.max(t)));
+        }
+    }
+    Ok(latest)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn session_activity(targets: &[PathBuf]) -> Activity {
     if targets.is_empty() {
-        return Activity::Idle;
+        // Nothing session-specific to inspect: refusing is the only safe
+        // answer. Reporting idle here classified every shared-store session
+        // as sweepable in the 2026-12-05 incident.
+        return Activity::Unknown("no session-specific liveness target".into());
     }
     let canonical = targets
         .iter()
@@ -46,33 +194,14 @@ pub(super) fn session_activity(targets: &[PathBuf]) -> Activity {
     Activity::Idle
 }
 
-/// Targets whose open handle proves that THIS session is live.
-///
-/// A shared store file is not such a signal. Every client of every session in
-/// that store holds the same handle, so the check cannot tell "this session is
-/// being written" from "the tool happens to be running": it blocks the whole
-/// source while anything is open, and it blocks nothing when the owning tool
-/// writes through a different path. For a shared store the per-session digest
-/// (the exported native bytes) carries that signal instead, and it is
-/// re-verified immediately before deletion.
-pub(super) fn liveness_targets(source: Source, targets: &[PathBuf]) -> Vec<PathBuf> {
-    match source {
-        // One shared store file holds every session: any handle on it belongs
-        // to the tool, not to one session. The per-session digest (the
-        // exported native bytes) carries the liveness signal instead, and it
-        // is re-verified immediately before deletion.
-        Source::Opencode | Source::Kilo => Vec::new(),
-        _ => targets.to_vec(),
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub(super) fn session_activity(targets: &[PathBuf]) -> Activity {
     if targets.is_empty() {
         // Nothing session-specific to inspect. lsof without file arguments
         // lists every open file on the machine, which would report Active for
-        // the whole host.
-        return Activity::Idle;
+        // the whole host; reporting idle here classified every shared-store
+        // session as sweepable in the 2026-12-05 incident.
+        return Activity::Unknown("no session-specific liveness target".into());
     }
     let mut command = Command::new("/usr/sbin/lsof");
     command.arg("-Fn");

@@ -25,6 +25,30 @@ pub(super) fn text(value: &Value) -> String {
     }
 }
 
+/// OpenCode/Kilo part arrays: text parts become their text; every other part
+/// (tool calls, reasoning, attachments) is preserved as one compact JSON line
+/// instead of being dropped — the 2026-12-05 compacts lost exactly this
+/// content and were still attested as complete. A plain string part (the
+/// inline fallback) passes through as-is.
+fn opencode_parts_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                let kind = part.get("type").and_then(Value::as_str).unwrap_or("text");
+                if matches!(kind, "text" | "input_text" | "output_text") {
+                    let text = part.get("text").and_then(Value::as_str)?;
+                    return Some(text.to_string());
+                }
+                Some(format!("[{kind}] {part}"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 pub fn dialogue(source: Source, event: Value) -> Result<Option<Value>, ReadError> {
     if source == Source::Vscode {
         let user = event
@@ -164,7 +188,7 @@ pub fn dialogue(source: Source, event: Value) -> Result<Option<Value>, ReadError
         }
         Source::Opencode | Source::Kilo => (
             event["message"]["role"].as_str().unwrap_or(""),
-            text(&event["parts"]),
+            opencode_parts_text(&event["parts"]),
         ),
         Source::Kiro => {
             let payload = event.get("payload").unwrap_or(&event);

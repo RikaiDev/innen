@@ -39,6 +39,26 @@ pub(crate) fn database_child_sessions(path: &Path, id: &str) -> Result<Vec<Strin
     })
 }
 
+/// How many user messages the store itself holds for one session: the floor
+/// the compaction coverage gate compares the extracted dialogue against.
+/// A user message with no parts projects no content, so only messages with
+/// parts count — the gate must never demand more than the reader can yield.
+pub(crate) fn native_user_message_count(path: &Path, id: &str) -> Result<Option<u64>, ReadError> {
+    let path = database_path(path);
+    let rows = super::sqlite(
+        &path,
+        &format!(
+            "SELECT json_object('n',count(*)) FROM message m WHERE m.session_id='{id}' AND json_extract(m.data,'$.role')='user' AND EXISTS(SELECT 1 FROM part p WHERE p.message_id=m.id)"
+        ),
+    )?;
+    Ok(Some(
+        rows.first()
+            .and_then(|row| row.get("n"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as u64,
+    ))
+}
+
 pub(crate) fn database_path(path: &Path) -> std::path::PathBuf {
     if path.is_dir() {
         path.join("kilo.db")

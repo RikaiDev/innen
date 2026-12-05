@@ -42,7 +42,10 @@ fn dialogue_lines(line: usize, event: &Value, out: &mut Vec<Value>) {
     }
     let role = event.get("role").and_then(Value::as_str).unwrap_or("");
     let content = event.get("content").and_then(Value::as_str).unwrap_or("");
-    if matches!(role, "user" | "assistant") && !content.trim().is_empty() {
+    // Every role is kept — tool calls and their output are the work record,
+    // and the 2026-12-05 compacts dropped exactly this content while still
+    // attesting completeness. Empty rows carry nothing to preserve.
+    if !content.trim().is_empty() {
         let mut row = json!({"line": line, "role": role, "content": content});
         if let Some(timestamp) = event.get("timestamp").filter(|t| !t.is_null()) {
             row["timestamp"] = timestamp.clone();
@@ -59,7 +62,7 @@ pub(super) fn compact_and_attest(
     candidate: &Candidate,
 ) -> Result<CompactRecord, Error> {
     let before = bundle(candidate)?;
-    match session_activity(&liveness_targets(candidate.source, &before.targets)) {
+    match assess_activity(candidate, &before.targets) {
         Activity::Idle => {}
         Activity::Active => {
             return Err(Error::Proof(
@@ -83,11 +86,12 @@ pub(super) fn compact_and_attest(
     };
 
     let mut warnings: Vec<String> = Vec::new();
-    let result = (|| -> Result<(u64, usize, String), Error> {
+    let result = (|| -> Result<(u64, usize, usize, String), Error> {
         let mut file = File::create(&partial).map_err(|error| io(&partial, error))?;
         let mut hasher = Sha256::new();
         let mut bytes = 0u64;
         let mut messages = 0usize;
+        let mut user_messages = 0usize;
         let mut rows = Vec::new();
         crate::conversation::stream_dialogue(
             &located,
@@ -104,15 +108,18 @@ pub(super) fn compact_and_attest(
                     hasher.update(&encoded);
                     bytes += encoded.len() as u64;
                     messages += 1;
+                    if row.get("role").and_then(Value::as_str) == Some("user") {
+                        user_messages += 1;
+                    }
                 }
                 Ok(())
             },
         )
         .map_err(|error| Error::Conversation(error.to_string()))?;
         file.sync_all().map_err(|error| io(&partial, error))?;
-        Ok((bytes, messages, hex(&hasher.finalize())))
+        Ok((bytes, messages, user_messages, hex(&hasher.finalize())))
     })();
-    let (bytes, messages, sha256) = match result {
+    let (bytes, messages, user_messages, sha256) = match result {
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_file(&partial);
@@ -125,6 +132,21 @@ pub(super) fn compact_and_attest(
         return Err(Error::Proof(
             "native session changed while compacting".into(),
         ));
+    }
+    // Coverage gate: the store must not give up bytes the read layer never
+    // saw. The 2026-12-05 reader regression hid every user message from the
+    // part-only projection while the store held 56; the compact attested as
+    // complete and the purge destroyed the originals. A short extraction now
+    // refuses the compact, which keeps the session and surfaces the failure.
+    let native_floor = native_user_message_floor(&located, &candidate.id)?;
+    if let Some(native) = native_floor {
+        if (user_messages as u64) < native {
+            let _ = fs::remove_file(&partial);
+            return Err(Error::Proof(format!(
+                "dialogue extraction covered {user_messages} of {native} user messages; \
+                 refusing to compact and purge a partially read session"
+            )));
+        }
     }
     fs::rename(&partial, &path).map_err(|error| io(&path, error))?;
 
@@ -229,4 +251,20 @@ pub(super) fn compact_and_attest(
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The store-side user-message count for database-backed sources; `None` when
+/// the source has no store-side floor to compare against (file-backed stores
+/// are already covered by the byte digest).
+fn native_user_message_floor(located: &Located, id: &str) -> Result<Option<u64>, Error> {
+    let count = match located.source {
+        Source::Opencode => {
+            crate::conversation::sources::native_user_message_count(&located.path, id)
+        }
+        Source::Kilo => {
+            crate::conversation::sources::kilo_db::native_user_message_count(&located.path, id)
+        }
+        _ => Ok(None),
+    };
+    count.map_err(|error| Error::Conversation(error.to_string()))
 }

@@ -2,10 +2,7 @@ use super::activity::Activity;
 use super::*;
 use crate::session_retention::types::BLOCKER_NEEDS_COMPRESSION;
 
-pub(super) fn assess_candidate(
-    root: &Path,
-    candidate: &Candidate,
-) -> Result<Assessment, Error> {
+pub(super) fn assess_candidate(root: &Path, candidate: &Candidate) -> Result<Assessment, Error> {
     let graph = load_graph(root)?;
     assess_candidate_with_graph(&graph, candidate)
 }
@@ -36,7 +33,7 @@ pub(super) fn assess_candidate_with_graph(
     // There is no retention window: the only keep-state is a session that is
     // still in progress. A live handle on the session's own storage is that
     // signal, so it is checked before every other gate.
-    match session_activity(&liveness_targets(candidate.source, &targets)) {
+    match assess_activity(candidate, &targets) {
         Activity::Active => {
             return Ok(Assessment {
                 session_id: candidate.id.clone(),
@@ -62,9 +59,7 @@ pub(super) fn assess_candidate_with_graph(
                 eligible: false,
                 in_progress: false,
                 already_cleaned: false,
-                blockers: vec![format!(
-                    "in-progress could not be verified: {detail}"
-                )],
+                blockers: vec![format!("in-progress could not be verified: {detail}")],
                 blocker_codes: vec![BLOCKER_ACTIVITY_UNKNOWN.into()],
                 targets,
             });
@@ -78,7 +73,12 @@ pub(super) fn assess_candidate_with_graph(
 
     // The adapter owns which sources can have children and where to look.
     let children = adapter_for(candidate.source)
-        .ok_or_else(|| Error::Proof(format!("no store adapter for {}", candidate.source.as_str())))?
+        .ok_or_else(|| {
+            Error::Proof(format!(
+                "no store adapter for {}",
+                candidate.source.as_str()
+            ))
+        })?
         .child_sessions(candidate)
         .map_err(|error| Error::Conversation(error.to_string()))?;
     if !children.is_empty() {
@@ -179,4 +179,3 @@ pub(super) fn assess_candidate_with_graph(
         targets: bundle.targets,
     })
 }
-

@@ -1,6 +1,5 @@
 use super::activity::{
-    liveness_targets, session_activity, snapshot_target_identities, verify_target_identities,
-    Activity,
+    assess_activity, snapshot_target_identities, verify_target_identities, Activity,
 };
 use super::*;
 
@@ -68,7 +67,7 @@ pub(super) fn delete_candidate(
         ));
     }
     verify_target_identities(&identities)?;
-    match session_activity(&liveness_targets(candidate.source, &assessment.targets)) {
+    match assess_activity(candidate, &assessment.targets) {
         Activity::Idle => {}
         Activity::Active => {
             return Err(Error::Purge(
@@ -112,10 +111,7 @@ pub(super) fn delete_candidate(
         Source::Mcode | Source::Copilot | Source::Grok => {
             delete_indexed_session(candidate, assessment)?
         }
-        source @ (Source::Cursor
-        | Source::Gemini
-        | Source::Vscode
-        | Source::Freebuff) => {
+        source @ (Source::Cursor | Source::Gemini | Source::Vscode | Source::Freebuff) => {
             debug_assert!(
                 NO_DELETE_ADAPTER_SOURCES.contains(&source),
                 "a source without a delete adapter must stay classified"
