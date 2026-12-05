@@ -473,6 +473,11 @@ fn ingest_journal_diff() {
     let assert = Command::cargo_bin("innen")
         .expect("cargo bin innen")
         .args(["--root", &root, "--format", "json", "ingest"])
+        // `innen ingest` runs the retention sweep against the stores resolved
+        // from $HOME; without this override the test purged 110 real opencode
+        // sessions on the author's machine (2026-12-05). HOME points at the
+        // fixture dir, so the sweep sees an empty store and stays hermetic.
+        .env("HOME", dir.path())
         .assert()
         .code(0);
     let out = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
@@ -487,7 +492,26 @@ fn ingest_journal_diff() {
         }],
     })
     .expect("want serializes");
-    assert_eq!(got, want, "ingest report must be byte-exact");
+
+    // Since v0.24.0 `innen ingest` also runs the retention sweep and appends
+    // its summary as a second JSON line. The ingest report stays byte-exact
+    // on line one; the sweep summary is asserted structurally so the golden
+    // pins the contract without restating every summary field.
+    let mut lines = got.lines();
+    assert_eq!(
+        lines.next().expect("ingest report line"),
+        want,
+        "ingest report must be byte-exact"
+    );
+    let sweep: serde_json::Value = serde_json::from_str(lines.next().expect("sweep summary line"))
+        .expect("sweep summary is json");
+    assert_eq!(
+        sweep["schema"], "innen.session-retention-sweep.v3",
+        "the merged ingest reports its retention sweep"
+    );
+    assert_eq!(sweep["executed"], true, "ingest executes the sweep");
+    assert_eq!(sweep["total"], 0, "an empty kb sweeps nothing");
+    assert!(lines.next().is_none(), "ingest prints exactly two lines");
 
     // Journal diff: exactly one `node.upsert` (ok.md); bad.md never appended.
     let journal =
