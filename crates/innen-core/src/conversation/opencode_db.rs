@@ -46,9 +46,59 @@ fn has_table(path: &Path, table: &str) -> Result<bool, ReadError> {
 /// message group is projected with the role the store actually holds.
 /// Generation 1 keeps messages in `message` with parts in the sibling `part`
 /// table and the role inside `message.data`.
+/// Which storage generation holds one session's messages. The live database
+/// carries both generations side by side, so the decision is per session, not
+/// per file: a v1 session in a v2-era database was invisible to the
+/// table-presence check, and its 325 siblings were refused by the coverage
+/// gate on 2026-12-05 instead of being purged unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Generation {
+    /// `session_message` rows exist: the v2 spine with real roles.
+    Spine,
+    /// `message`/`part` rows exist: the v1 layout with the role in `data`.
+    V1,
+    /// Only `session_part` rows exist: assistant output without a spine.
+    PartsOnly,
+    /// No message storage holds this id.
+    Empty,
+}
+
+fn session_generation(path: &Path, id: &str) -> Result<Generation, ReadError> {
+    if has_table(path, "session_message")? {
+        let rows = sqlite(
+            path,
+            &format!(
+                "SELECT json_object('n',count(*)) FROM session_message WHERE session_id='{id}'"
+            ),
+        )?;
+        if count_of(&rows) > 0 {
+            return Ok(Generation::Spine);
+        }
+    }
+    if has_table(path, "message")? {
+        let rows = sqlite(
+            path,
+            &format!("SELECT json_object('n',count(*)) FROM message WHERE session_id='{id}'"),
+        )?;
+        if count_of(&rows) > 0 {
+            return Ok(Generation::V1);
+        }
+    }
+    if has_table(path, "session_part")? {
+        let rows = sqlite(
+            path,
+            &format!("SELECT json_object('n',count(*)) FROM session_part WHERE session_id='{id}'"),
+        )?;
+        if count_of(&rows) > 0 {
+            return Ok(Generation::PartsOnly);
+        }
+    }
+    Ok(Generation::Empty)
+}
+
 fn message_sql(path: &Path, id: &str, paging: &str) -> Result<String, ReadError> {
     // Indexed session query only: never dump the multi-GB database.
-    if has_table(path, "session_message")? {
+    if session_generation(path, id)? == Generation::Spine {
         // Generation 2 spine: session_message holds EVERY message with its
         // real role — user input included. The previous part-only reader
         // never read this table (user input is absent from session_part), so
@@ -59,7 +109,7 @@ fn message_sql(path: &Path, id: &str, paging: &str) -> Result<String, ReadError>
         Ok(format!(
             "SELECT json_object('id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',CASE WHEN m.type='user' THEN json(json_array(json_object('type','text','text',json_extract(m.data,'$.text')))) ELSE COALESCE(NULLIF((SELECT json(json_group_array(json(p.data) ORDER BY p.ordinal)) FROM session_part p WHERE p.message_id=m.id),'[]'),json(json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary')))))) END) FROM session_message m WHERE m.session_id='{id}' ORDER BY m.seq{paging}"
         ))
-    } else if has_table(path, "session_part")? {
+    } else if session_generation(path, id)? == Generation::PartsOnly {
         // Assistant-only fallback for stores that persist parts without the
         // message spine: the part rows carry no role, so the group is
         // projected with the role the store actually holds.
@@ -164,24 +214,28 @@ pub(crate) fn export_session_rows(path: &Path, id: &str) -> Result<Vec<Value>, R
 /// what the reader can project.
 pub(crate) fn native_user_message_count(path: &Path, id: &str) -> Result<Option<u64>, ReadError> {
     let path = database_path(path);
-    if has_table(&path, "session_message")? {
-        let rows = sqlite(
-            &path,
-            &format!(
-                "SELECT json_object('n',count(*)) FROM session_message WHERE session_id='{id}' AND type='user' AND json_extract(data,'$.text') IS NOT NULL AND json_extract(data,'$.text') <> ''"
-            ),
-        )?;
-        Ok(Some(count_of(&rows)))
-    } else if has_table(&path, "message")? {
-        let rows = sqlite(
-            &path,
-            &format!(
-                "SELECT json_object('n',count(*)) FROM message WHERE session_id='{id}' AND json_extract(data,'$.role')='user'"
-            ),
-        )?;
-        Ok(Some(count_of(&rows)))
-    } else {
-        Ok(None)
+    match session_generation(&path, id)? {
+        Generation::Spine => {
+            let rows = sqlite(
+                &path,
+                &format!(
+                    "SELECT json_object('n',count(*)) FROM session_message WHERE session_id='{id}' AND type='user' AND json_extract(data,'$.text') IS NOT NULL AND json_extract(data,'$.text') <> ''"
+                ),
+            )?;
+            Ok(Some(count_of(&rows)))
+        }
+        Generation::V1 => {
+            let rows = sqlite(
+                &path,
+                &format!(
+                    "SELECT json_object('n',count(*)) FROM message WHERE session_id='{id}' AND json_extract(data,'$.role')='user'"
+                ),
+            )?;
+            Ok(Some(count_of(&rows)))
+        }
+        // Parts-only stores persist no user rows; an empty id has nothing to
+        // count. Both floors are zero, which the coverage gate always meets.
+        Generation::PartsOnly | Generation::Empty => Ok(Some(0)),
     }
 }
 
@@ -361,6 +415,50 @@ mod opencode_schema_tests {
             native_user_message_count(&db, "ses_live").unwrap(),
             Some(1),
             "the store-side user floor sees the user message"
+        );
+        assert_eq!(fs::read(&db).unwrap(), before, "reads must not mutate");
+    }
+
+    #[test]
+    fn v1_session_inside_a_v2_database_reads_from_its_own_generation() {
+        // Both generations share one file. A session whose rows live only in
+        // the v1 tables must be read from them — a table-presence check
+        // routes it to the empty spine and refuses it unread (the
+        // 2026-12-05 sweep failed 325 sessions this way; refusing is the
+        // safe failure mode, but the reader should simply see them).
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("opencode.db");
+        create(
+            &db,
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+              CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);\
+              CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,time_created INTEGER,data TEXT);\
+              CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+              CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);\
+              CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);\
+              INSERT INTO session_v2 VALUES('ses_live',NULL,'/tmp/p',10,20);\
+              INSERT INTO session_message VALUES('m1','ses_live','user',1,100,100,'{\"time\":{\"created\":100},\"text\":\"spine question\"}');\
+              INSERT INTO session VALUES('ses_legacy',NULL,'/tmp/p',1,2);\
+              INSERT INTO message VALUES('mo1','ses_legacy',1,'{\"role\":\"user\"}');\
+              INSERT INTO part VALUES('p1','mo1',1,'{\"type\":\"text\",\"text\":\"legacy question\"}');",
+        );
+        let before = fs::read(&db).unwrap();
+
+        let legacy =
+            crate::conversation::read(Some(&db), "opencode", "ses_legacy", "dialogue", 0, 20)
+                .unwrap();
+        assert_eq!(legacy.records.len(), 1, "the v1 session is visible");
+        assert_eq!(legacy.records[0].event["role"], "user");
+        assert_eq!(legacy.records[0].event["content"], "legacy question");
+
+        let live = crate::conversation::read(Some(&db), "opencode", "ses_live", "dialogue", 0, 20)
+            .unwrap();
+        assert_eq!(live.records[0].event["content"], "spine question");
+
+        assert_eq!(
+            native_user_message_count(&db, "ses_legacy").unwrap(),
+            Some(1),
+            "the v1 floor counts the legacy user message"
         );
         assert_eq!(fs::read(&db).unwrap(), before, "reads must not mutate");
     }

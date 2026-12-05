@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    default_stores, err, mcode_runtime_db, mcode_session_dir_suffix, session_table, sqlite,
+    default_stores, err, mcode_runtime_db, mcode_session_dir_suffix, session_tables, sqlite,
     Located, ReadError, Source,
 };
 
@@ -51,18 +51,29 @@ pub fn locate(root: Option<&Path>, source: &str, id: &str) -> Result<Located, Re
             } else {
                 root
             };
-            if path.try_exists().map_err(|e| err(&path, e))?
-                && !sqlite(
-                    &path,
-                    &format!(
-                        "SELECT json_object('id',id) FROM {} WHERE id='{}' LIMIT 1",
-                        session_table(&path)?,
-                        id
-                    ),
-                )?
-                .is_empty()
-            {
-                vec![path]
+            if path.try_exists().map_err(|e| err(&path, e))? {
+                // Both storage generations share one file; the session lives
+                // in whichever holds its row (v1 sessions in a v2-era database
+                // are real and were invisible to a single-table lookup).
+                let mut found = false;
+                for table in session_tables(&path)? {
+                    if !sqlite(
+                        &path,
+                        &format!(
+                            "SELECT json_object('id',id) FROM {table} WHERE id='{id}' LIMIT 1"
+                        ),
+                    )?
+                    .is_empty()
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    vec![path]
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             }

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.24.2] - 2026-12-05
+
+### Fixed
+
+- OpenCode storage generations are decided per session, not per file: a v1
+  session inside a v2-era database reads from `message`/`part` instead of the
+  empty `session_message` spine, and locate() finds it in either generation.
+  The 2026-12-05 sweep refused 325 such sessions unread — the safe failure
+  mode, and now the reader simply sees them. (#1)
+
 ## [0.24.1] - 2026-12-05
 
 ### Fixed
