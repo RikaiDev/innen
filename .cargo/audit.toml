@@ -1,0 +1,17 @@
+# cargo-audit advisory config. CI runs `cargo audit --deny warnings`, so every
+# advisory that is accepted rather than fixed must be ignored here, with the
+# reason and the condition that retires the ignore. Real vulnerabilities are
+# never ignored: an advisory without an entry still fails the build.
+
+[advisories]
+ignore = [
+    # chrono 0.4.45 is the newest published release; the unmaintained advisory
+    # reflects upstream maintenance status, not a fixed defect. Retire this
+    # entry when chrono publishes a maintained release or the dependency is
+    # replaced.
+    "RUSTSEC-2026-0543",
+    # rustix 1.1.4 is the newest published release; the unsound advisory has
+    # no fixed version to move to yet. Re-audit on every rustix update and
+    # remove this entry as soon as a fixed release exists.
+    "RUSTSEC-2026-0486",
+]
