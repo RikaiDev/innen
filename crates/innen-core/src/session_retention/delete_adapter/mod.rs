@@ -91,7 +91,18 @@ pub(super) fn delete_candidate(
         Source::Opencode => {
             let args = opencode_delete_args(&candidate.id);
             let borrowed = args.iter().map(String::as_str).collect::<Vec<&str>>();
-            run_delete("opencode", &borrowed)?
+            if let Err(error) = run_delete("opencode", &borrowed) {
+                // The CLI deletes only its live generation: a v1 session in a
+                // v2-era database is real storage the coverage gate already
+                // archived, and the CLI reports it as absent. The owner ruled
+                // that a sweep leaves nothing recallable behind, so the v1
+                // rows go through the shared-database deletion instead.
+                let detail = error.to_string();
+                if !detail.contains("Session not found") {
+                    return Err(error);
+                }
+                delete_shared_db_session(candidate)?;
+            }
         }
         Source::Claude | Source::Qwen => {
             fs::remove_file(&candidate.path).map_err(|error| io(&candidate.path, error))?;

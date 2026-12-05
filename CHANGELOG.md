@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.24.3] - 2026-12-05
+
+### Fixed
+
+- The OpenCode delete falls back to shared-database row deletion when the CLI
+  reports `Session not found`: a v1 session in a v2-era database is real
+  storage the coverage gate already archived, and per the owner's ruling a
+  sweep leaves nothing recallable behind. (#1)
+
 ## [0.24.2] - 2026-12-05
 
 ### Fixed
