@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.24.1] - 2026-12-05
+
+### Fixed
+
+- Retention never sweeps an unverifiable or partially-read session. The
+  2026-12-05 ingest classified every shared-store session as idle and purged
+  339 live mcode and 275 opencode sessions, running ones included. Four root
+  causes removed at the source (#1):
+  - Liveness for shared-database stores (opencode, kilo, mcode) now comes
+    from the store's own data — unexpired mcode turn leases and a 48-hour
+    write recency window — and every measurement failure blocks the sweep
+    instead of reporting idle.
+  - The OpenCode reader reads `session_message` as the spine, so user
+    messages carry their real role again (the part-only projection never saw
+    them), and non-text parts survive in dialogue and compacts instead of
+    being dropped.
+  - Compaction keeps every role and refuses to compact when the extraction
+    saw fewer user messages than the store holds; the attested export covers
+    the message spine.
+  - The mcode delete enumerates session-keyed tables from the store's own
+    schema and verifies none still holds rows for the session after the
+    delete.
+
 ## [0.24.0] - 2026-12-05
 
 ### Fixed
