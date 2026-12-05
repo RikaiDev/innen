@@ -2,11 +2,6 @@ use super::activity::Activity;
 use super::*;
 use crate::session_retention::types::BLOCKER_NEEDS_COMPRESSION;
 
-pub(super) fn assess_candidate(root: &Path, candidate: &Candidate) -> Result<Assessment, Error> {
-    let graph = load_graph(root)?;
-    assess_candidate_with_graph(&graph, candidate)
-}
-
 pub(super) fn assess_candidate_with_graph(
     graph: &crate::graph::Materialized,
     candidate: &Candidate,

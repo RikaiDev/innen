@@ -47,6 +47,49 @@ pub(super) fn load_graph(root: &Path) -> Result<crate::graph::Materialized, Erro
     Ok(materialize(&events, None, false))
 }
 
+/// The graph of ONE session, read by streaming the journal and keeping only
+/// the events that mention it. The full-graph load re-reads and
+/// re-materializes the entire journal per candidate — at 104 MB and 325
+/// candidates that was hours of pure I/O (the 2026-12-05 hang). The filter is
+/// exact: ids are unique strings, so a journal line mentioning this id
+/// belongs to this session; materialize() applies the same ops it applies to
+/// the full stream, so the per-session graph carries exactly the nodes and
+/// edges the assessments read.
+pub(super) fn load_session_graph(
+    root: &Path,
+    session_id: &str,
+) -> Result<crate::graph::Materialized, Error> {
+    use std::io::BufRead;
+    let journal = root.join(".innen").join("journal.jsonl");
+    if !journal.exists() {
+        // A fresh knowledge base has no journal yet: the per-session graph is
+        // empty, exactly like the full load's first run.
+        return Ok(materialize(&[], None, false));
+    }
+    let file = fs::File::open(&journal).map_err(|error| io(&journal, error))?;
+    // The bare id, unquoted: it appears both as a quoted session_id value and
+    // embedded inside composite node ids (compact-transcript:<source>:<id>).
+    let needle = session_id.to_string();
+    let mut events = Vec::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.map_err(|error| io(&journal, error))?;
+        if !line.contains(&needle) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            // A corrupted line cannot be attributed to any session; the full
+            // load's quarantine scan handles it on the next open.
+            continue;
+        };
+        events.push(json!({
+            "op": entry.get("op").cloned().unwrap_or(Value::Null),
+            "payload": entry.get("payload").cloned().unwrap_or(Value::Null),
+            "observed_utc": entry.get("observed_utc").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    Ok(materialize(&events, None, false))
+}
+
 pub(super) fn io(path: &Path, error: impl std::fmt::Display) -> Error {
     Error::Io(path.display().to_string(), error.to_string())
 }

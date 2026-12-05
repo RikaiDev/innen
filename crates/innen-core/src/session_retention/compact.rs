@@ -32,28 +32,6 @@ pub struct CompactRecord {
     pub source_bytes: u64,
 }
 
-fn dialogue_lines(line: usize, event: &Value, out: &mut Vec<Value>) {
-    // VS Code projects one request as a pair of messages; every other source is one message.
-    if let Some(messages) = event.get("messages").and_then(Value::as_array) {
-        for message in messages {
-            dialogue_lines(line, message, out);
-        }
-        return;
-    }
-    let role = event.get("role").and_then(Value::as_str).unwrap_or("");
-    let content = event.get("content").and_then(Value::as_str).unwrap_or("");
-    // Every role is kept — tool calls and their output are the work record,
-    // and the 2026-12-05 compacts dropped exactly this content while still
-    // attesting completeness. Empty rows carry nothing to preserve.
-    if !content.trim().is_empty() {
-        let mut row = json!({"line": line, "role": role, "content": content});
-        if let Some(timestamp) = event.get("timestamp").filter(|t| !t.is_null()) {
-            row["timestamp"] = timestamp.clone();
-        }
-        out.push(row);
-    }
-}
-
 /// Write the compact transcript and record conversation, compact-transcript,
 /// provenance edge and retention proof in the journal. Refuses when the native
 /// session is active or its bytes change while compacting.
@@ -87,35 +65,67 @@ pub(super) fn compact_and_attest(
 
     let mut warnings: Vec<String> = Vec::new();
     let result = (|| -> Result<(u64, usize, usize, String), Error> {
-        let mut file = File::create(&partial).map_err(|error| io(&partial, error))?;
-        let mut hasher = Sha256::new();
-        let mut bytes = 0u64;
-        let mut messages = 0usize;
-        let mut user_messages = 0usize;
-        let mut rows = Vec::new();
+        // Layered build: intent and reasoning verbatim, tool actions as
+        // evidence digests (owner contract 2026-12-05, #1).
+        let mut layered = layers::Layered::default();
         crate::conversation::stream_dialogue(
             &located,
             &candidate.id,
             &mut warnings,
             |line, event| {
-                rows.clear();
-                dialogue_lines(line, &event, &mut rows);
-                for row in &rows {
-                    let mut encoded = serde_json::to_vec(row).expect("dialogue row serializes");
-                    encoded.push(b'\n');
-                    file.write_all(&encoded)
-                        .map_err(|error| crate::conversation::ReadError(error.to_string()))?;
-                    hasher.update(&encoded);
-                    bytes += encoded.len() as u64;
-                    messages += 1;
-                    if row.get("role").and_then(Value::as_str) == Some("user") {
-                        user_messages += 1;
-                    }
-                }
+                layers::fold(
+                    &mut layered,
+                    line,
+                    event["role"].as_str().unwrap_or(""),
+                    event["content"].as_str().unwrap_or(""),
+                    None,
+                );
                 Ok(())
             },
         )
         .map_err(|error| Error::Conversation(error.to_string()))?;
+        let user_messages = layered.accounting.user_lines;
+
+        // Giant sessions earn the distilled brief: an external command (the
+        // owner's AI stack) turns the layered record into the session's
+        // meaning, citing the source lines it read. Everything here is
+        // bounded and idle-friendly; a failed or hung distiller degrades to
+        // no brief, never to an unarchived session.
+        let mut brief: Option<String> = None;
+        if before.bytes >= layers::DISTILL_NATIVE_THRESHOLD_BYTES {
+            let input = layers::build_distill_input(
+                &candidate.id,
+                candidate.source.as_str(),
+                &layered.records,
+            );
+            match layers::run_distill(&input) {
+                Ok(text) => {
+                    warnings.extend(layers::citation_warnings(
+                        &text,
+                        &layered.accounting.covered,
+                    ));
+                    brief = Some(text);
+                }
+                Err(detail) => warnings.push(format!("distillation skipped: {detail}")),
+            }
+        }
+
+        let page = layers::pack(
+            &candidate.id,
+            candidate.source,
+            &located.path,
+            brief.as_deref(),
+            &layered.records,
+            &warnings,
+        );
+        let mut file = File::create(&partial).map_err(|error| io(&partial, error))?;
+        let mut hasher = Sha256::new();
+        let encoded = serde_json::to_vec(&page).expect("archive page serializes");
+        file.write_all(&encoded)
+            .map_err(|error| crate::conversation::ReadError(error.to_string()))?;
+        hasher.update(&encoded);
+        let bytes = encoded.len() as u64;
+        let messages = layered.records.len() + usize::from(brief.is_some());
         file.sync_all().map_err(|error| io(&partial, error))?;
         Ok((bytes, messages, user_messages, hex(&hasher.finalize())))
     })();
@@ -176,7 +186,7 @@ pub(super) fn compact_and_attest(
         session_closed: true,
         latest_checkpoint: latest_checkpoint.as_ref(),
     })?;
-    let mut graph = load_graph(root)?;
+    let mut graph = load_session_graph(root, &candidate.id)?;
     // `write_compressed_conversation` inserts the conversation node into the
     // in-memory graph without journaling it. Snapshot journal-backed presence
     // first: checking after the write always sees the node as present and

@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.25.0] - 2026-12-06
+
+### Added
+
+- Meaning-preserving layered compaction (owner contract 2026-12-05): the
+  archive keeps user intent and assistant reasoning verbatim, tool actions as
+  evidence digests (tool, command-shaped summary, output sha256, head/tail),
+  and — for sessions at or above 5 MB — an AI-distilled brief produced by a
+  configurable external command (`INNEN_DISTILL_COMMAND`, input on stdin,
+  brief on stdout; the engine holds no keys and no client). Archives are
+  packed in the reversible grammar factoring (`innen.rows.v1` /
+  `innen.strings.v1`) with the decode guide embedded, and the coverage gate
+  reconciles every message to a layer before any purge. (#1)
+
+### Fixed
+
+- Retention graph loads are per session: the sweep streamed the entire
+  journal per candidate (104 MB × 325 candidates = hours of pure I/O — the
+  2026-12-05 hang); `load_session_graph` keeps only the events mentioning the
+  session. (#1)
+
 ## [0.24.4] - 2026-12-05
 
 ### Added

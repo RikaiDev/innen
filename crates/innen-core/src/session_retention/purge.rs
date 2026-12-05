@@ -46,7 +46,10 @@ pub(super) fn purge_candidate(
     } else {
         None
     };
-    let assessment = match assess_candidate(root, candidate) {
+    let assessment = match assess_candidate_with_graph(
+        &load_session_graph(root, candidate.id.as_str())?,
+        candidate,
+    ) {
         Ok(assessment) => assessment,
         Err(error) => {
             if let Some(id) = attempt_id.as_deref() {

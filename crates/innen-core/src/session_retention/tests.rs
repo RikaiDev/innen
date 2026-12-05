@@ -639,17 +639,23 @@ fn sweep_compacts_an_unattested_closed_session_then_purges_it() {
         .join(COMPACT_DIR)
         .join("claude")
         .join(format!("{ID}.jsonl"));
-    let rows: Vec<Value> = fs::read_to_string(&compact)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(rows.len(), 2);
+    // Since v0.25.0 the compact is one layered page: intent and reasoning
+    // verbatim, tool actions as digests, packed in the reversible grammar
+    // envelope (tiny pages stay plain JSON when factoring does not pay).
+    let archive: Value = serde_json::from_str(&fs::read_to_string(&compact).unwrap()).unwrap();
+    assert_eq!(archive["view"], "archive");
+    assert_eq!(archive["session_id"], ID);
+    let records = archive["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2, "both messages are archived");
     assert_eq!(
-        (rows[0]["role"].as_str(), rows[0]["line"].as_u64()),
+        (
+            records[0]["event"]["role"].as_str(),
+            records[0]["line"].as_u64()
+        ),
         (Some("user"), Some(1))
     );
-    assert_eq!(rows[1]["content"], "answer");
+    assert_eq!(records[0]["event"]["content"], "question");
+    assert_eq!(records[1]["event"]["content"], "answer");
     assert_eq!(
         run.compact_bytes_written,
         fs::metadata(&compact).unwrap().len()

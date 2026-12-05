@@ -32,6 +32,7 @@ mod compact;
 mod delete_adapter;
 mod idle;
 mod inventory;
+mod layers;
 mod policy;
 mod purge;
 mod receipt;
@@ -53,7 +54,7 @@ pub use types::{
 
 use inventory::inventory_of;
 use purge::purge_candidate;
-use support::{hard_links, io, load_graph};
+use support::{hard_links, io, load_graph, load_session_graph};
 use types::{
     TargetIdentity, BLOCKER_ACTIVITY_UNKNOWN, BLOCKER_ASSESSMENT_ERROR,
     BLOCKER_ATTESTATION_MISSING, BLOCKER_CHILD_SESSIONS, BLOCKER_KNOWLEDGE_MISSING, SCHEMA,
@@ -65,7 +66,7 @@ use activity::{assess_activity, Activity};
 use archive::{bundle, candidate_targets, find_candidate, measured_bytes};
 use compact::compact_and_attest;
 use delete_adapter::delete_candidate;
-use policy::{assess_candidate, assess_candidate_with_graph};
+use policy::assess_candidate_with_graph;
 use receipt::{record_purge_attempt, record_purge_failure};
 
 #[cfg(test)]
