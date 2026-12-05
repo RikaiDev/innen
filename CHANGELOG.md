@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.24.4] - 2026-12-05
+
+### Added
+
+- The sweep is idle-only by construction (owner ruling 2026-12-05): it
+  demotes itself to the background class at start (macOS `taskpolicy -b`;
+  `renice 19` on Linux), and between sessions it reads the kernel
+  memory-pressure level and sleeps while the host is under pressure (30s
+  warn, 120s critical). Under pressure the demoted sweep is the first thing
+  the kernel pages out, so it yields the machine to running programs and
+  still always finishes on its own — no external supervision. (#1)
+
 ## [0.24.3] - 2026-12-05
 
 ### Fixed

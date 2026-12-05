@@ -56,6 +56,10 @@ pub fn sweep(
     execute: bool,
 ) -> Result<SweepReceipt, Error> {
     // One enumeration for the whole sweep: it reads the tail of every session.
+    // The sweep runs for hours and owns only spare capacity (owner ruling
+    // 2026-12-05): demote before touching anything, then keep yielding to the
+    // host between sessions so a running program is never stalled.
+    idle::demote_self();
     let store = find_all_candidates(source, source_root)
         .map_err(|error| Error::Conversation(error.to_string()))?;
     let assessments = inventory_of(root, &store)?;
@@ -116,6 +120,7 @@ pub fn sweep(
         .collect();
     work.sort_by_key(|item| std::cmp::Reverse(depth(&item.session_id)));
     for assessment in work {
+        idle::yield_to_pressure();
         let needs_compact = !assessment.eligible;
         // Measured before anything is deleted; reported in dry runs too.
         let (other_links, linked_bytes) = hard_links(&assessment.targets);

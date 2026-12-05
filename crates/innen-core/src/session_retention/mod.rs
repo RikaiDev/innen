@@ -30,6 +30,7 @@ mod archive;
 mod attest;
 mod compact;
 mod delete_adapter;
+mod idle;
 mod inventory;
 mod policy;
 mod purge;
