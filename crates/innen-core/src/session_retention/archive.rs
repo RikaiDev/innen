@@ -57,7 +57,12 @@ pub(crate) struct Bundle {
 /// for content hashing.
 pub(super) fn bundle(candidate: &Candidate) -> Result<Bundle, Error> {
     adapter_for(candidate.source)
-        .ok_or_else(|| Error::Proof(format!("no store adapter for {}", candidate.source.as_str())))?
+        .ok_or_else(|| {
+            Error::Proof(format!(
+                "no store adapter for {}",
+                candidate.source.as_str()
+            ))
+        })?
         .bundle(candidate)
 }
 

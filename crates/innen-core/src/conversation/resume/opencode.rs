@@ -30,48 +30,48 @@ pub(crate) fn scan_opencode_sessions(
     // made the other generation invisible.
     let mut seen = std::collections::HashSet::new();
     for table in crate::conversation::opencode_db::session_tables(&db_path)? {
-    let sql = format!(
+        let sql = format!(
         "SELECT json_object('id',id,'directory',directory,'modified',datetime(time_updated/1000,'unixepoch')) FROM {table}"
     );
-    // Completion classification happens only in the unfinished evidence
-    // layer; discovery stays a plain enumeration like every other source.
-    let Some(rows) = super::store_query_with_retry(&db_path, &sql) else {
-        return Ok(());
-    };
-    for row in rows {
-        let dir = row.get("directory").and_then(Value::as_str).unwrap_or("");
-        let matched = if all_projects {
-            true
-        } else {
-            target_strings.iter().any(|ts| ts == dir)
+        // Completion classification happens only in the unfinished evidence
+        // layer; discovery stays a plain enumeration like every other source.
+        let Some(rows) = super::store_query_with_retry(&db_path, &sql) else {
+            return Ok(());
         };
-        if matched {
-            if let Some(sid) = row.get("id").and_then(Value::as_str) {
-                if let Ok(id) = sources::validate_id(sid) {
-                    if !seen.insert(id.clone()) {
-                        continue;
+        for row in rows {
+            let dir = row.get("directory").and_then(Value::as_str).unwrap_or("");
+            let matched = if all_projects {
+                true
+            } else {
+                target_strings.iter().any(|ts| ts == dir)
+            };
+            if matched {
+                if let Some(sid) = row.get("id").and_then(Value::as_str) {
+                    if let Ok(id) = sources::validate_id(sid) {
+                        if !seen.insert(id.clone()) {
+                            continue;
+                        }
+                        let modified = row
+                            .get("modified")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        let project = if dir.is_empty() {
+                            Some("unknown".into())
+                        } else {
+                            Some(dir.to_string())
+                        };
+                        candidates.push(Candidate {
+                            id,
+                            source: Source::Opencode,
+                            modified,
+                            path: db_path.clone(),
+                            project,
+                            parent_id: None,
+                        });
                     }
-                    let modified = row
-                        .get("modified")
-                        .and_then(Value::as_str)
-                        .map(String::from);
-                    let project = if dir.is_empty() {
-                        Some("unknown".into())
-                    } else {
-                        Some(dir.to_string())
-                    };
-                    candidates.push(Candidate {
-                        id,
-                        source: Source::Opencode,
-                        modified,
-                        path: db_path.clone(),
-                        project,
-                        parent_id: None,
-                    });
                 }
             }
         }
-    }
     }
     Ok(())
 }

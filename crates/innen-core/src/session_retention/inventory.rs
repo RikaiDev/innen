@@ -25,21 +25,19 @@ pub(super) fn inventory_of(
         .iter()
         .map(|candidate| {
             Ok(
-                assess_candidate_with_graph(&graph, candidate).unwrap_or_else(
-                    |error| Assessment {
-                        session_id: candidate.id.clone(),
-                        source: candidate.source.as_str().into(),
-                        modified: candidate.modified.clone(),
-                                                source_bytes: 0,
-                        source_sha256: String::new(),
-                        eligible: false,
-                        in_progress: false,
-                        already_cleaned: false,
-                        blockers: vec![format!("assessment failed: {error}")],
-                        blocker_codes: vec![BLOCKER_ASSESSMENT_ERROR.into()],
-                        targets: candidate_targets(candidate),
-                    },
-                ),
+                assess_candidate_with_graph(&graph, candidate).unwrap_or_else(|error| Assessment {
+                    session_id: candidate.id.clone(),
+                    source: candidate.source.as_str().into(),
+                    modified: candidate.modified.clone(),
+                    source_bytes: 0,
+                    source_sha256: String::new(),
+                    eligible: false,
+                    in_progress: false,
+                    already_cleaned: false,
+                    blockers: vec![format!("assessment failed: {error}")],
+                    blocker_codes: vec![BLOCKER_ASSESSMENT_ERROR.into()],
+                    targets: candidate_targets(candidate),
+                }),
             )
         })
         .collect()

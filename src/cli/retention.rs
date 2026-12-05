@@ -106,24 +106,20 @@ pub(super) fn cmd_retention(root: &std::path::Path, format: &str, args: &Retenti
                         Err(error) => return fail(&error.to_string()),
                     }
                 };
-                innen_core::session_retention::inventory(
-                    root,
-                    source,
-                    args.source_root.as_deref(),
-                )
-                .and_then(|value| {
-                    let output = if args.details {
-                        serde_json::to_value(value)
-                    } else {
-                        serde_json::to_value(innen_core::session_retention::summarize_inventory(
-                            &value,
-                        ))
-                    };
-                    output.map_err(|error| {
-                        innen_core::session_retention::Error::Proof(error.to_string())
+                innen_core::session_retention::inventory(root, source, args.source_root.as_deref())
+                    .and_then(|value| {
+                        let output = if args.details {
+                            serde_json::to_value(value)
+                        } else {
+                            serde_json::to_value(
+                                innen_core::session_retention::summarize_inventory(&value),
+                            )
+                        };
+                        output.map_err(|error| {
+                            innen_core::session_retention::Error::Proof(error.to_string())
+                        })
                     })
-                })
-                .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())
             }
         }
         RetentionOp::Attest(args) => innen_core::session_retention::attest(

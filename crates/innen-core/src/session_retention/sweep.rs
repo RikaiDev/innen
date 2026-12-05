@@ -69,12 +69,18 @@ pub fn sweep(
         total: assessments.len(),
         eligible,
         in_progress: assessments.iter().filter(|item| item.in_progress).count(),
-        already_cleaned: assessments.iter().filter(|item| item.already_cleaned).count(),
+        already_cleaned: assessments
+            .iter()
+            .filter(|item| item.already_cleaned)
+            .count(),
         compactable,
         blocked: assessments.len()
             - eligible
             - assessments.iter().filter(|item| item.in_progress).count()
-            - assessments.iter().filter(|item| item.already_cleaned).count()
+            - assessments
+                .iter()
+                .filter(|item| item.already_cleaned)
+                .count()
             - compactable,
         compacted: 0,
         removed: 0,
