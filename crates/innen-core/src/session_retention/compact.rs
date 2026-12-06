@@ -86,35 +86,11 @@ pub(super) fn compact_and_attest(
         .map_err(|error| Error::Conversation(error.to_string()))?;
         let user_messages = layered.accounting.user_lines;
 
-        // Giant sessions earn the distilled brief: an external command (the
-        // owner's AI stack) turns the layered record into the session's
-        // meaning, citing the source lines it read. Everything here is
-        // bounded and idle-friendly; a failed or hung distiller degrades to
-        // no brief, never to an unarchived session.
-        let mut brief: Option<String> = None;
-        if before.bytes >= layers::DISTILL_NATIVE_THRESHOLD_BYTES {
-            let input = layers::build_distill_input(
-                &candidate.id,
-                candidate.source.as_str(),
-                &layered.records,
-            );
-            match layers::run_distill(&input) {
-                Ok(text) => {
-                    warnings.extend(layers::citation_warnings(
-                        &text,
-                        &layered.accounting.covered,
-                    ));
-                    brief = Some(text);
-                }
-                Err(detail) => warnings.push(format!("distillation skipped: {detail}")),
-            }
-        }
-
         let page = layers::pack(
             &candidate.id,
             candidate.source,
             &located.path,
-            brief.as_deref(),
+            None,
             &layered.records,
             &warnings,
         );
@@ -125,7 +101,7 @@ pub(super) fn compact_and_attest(
             .map_err(|error| crate::conversation::ReadError(error.to_string()))?;
         hasher.update(&encoded);
         let bytes = encoded.len() as u64;
-        let messages = layered.records.len() + usize::from(brief.is_some());
+        let messages = layered.records.len();
         file.sync_all().map_err(|error| io(&partial, error))?;
         Ok((
             bytes,

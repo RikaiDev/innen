@@ -18,6 +18,21 @@ pub fn load_database(located: &Located, id: &str, offset: usize) -> Result<Vec<V
     super::sqlite(&path, &sql)
 }
 
+/// The streaming read used by compaction: keyset pagination on rowid (the
+/// owner contract's O(n) fix for giant sessions, #1). Each envelope carries
+/// `rowid` for the next cursor.
+pub fn load_database_after(
+    located: &Located,
+    id: &str,
+    after_rowid: i64,
+) -> Result<Vec<Value>, ReadError> {
+    let path = database_path(&located.path);
+    let sql = format!(
+        "SELECT json_object('rowid',m.rowid,'id',m.id,'message',json(m.data),'parts',json((SELECT json_group_array(json(p.data)) FROM (SELECT data FROM part WHERE message_id=m.id ORDER BY time_created,id) p))) FROM message m WHERE m.session_id='{id}' AND m.rowid > {after_rowid} ORDER BY m.rowid LIMIT 200"
+    );
+    super::sqlite(&path, &sql)
+}
+
 pub(crate) fn load_database_session(path: &Path, id: &str) -> Result<Vec<Value>, ReadError> {
     let path = database_path(path);
     let sql = format!(

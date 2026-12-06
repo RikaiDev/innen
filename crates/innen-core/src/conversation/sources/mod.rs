@@ -3,7 +3,7 @@
 //! OpenCode stores sessions in SQLite and its schema changed name in v2; that
 //! reader lives in [`super::opencode_db`] and is re-exported here so callers
 //! reach session storage through one module.
-pub use super::opencode_db::load_database;
+pub use super::opencode_db::{load_database, load_database_after};
 pub mod freebuff;
 pub mod kilo_db;
 pub mod kiro;

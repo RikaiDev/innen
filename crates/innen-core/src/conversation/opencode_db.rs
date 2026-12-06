@@ -130,6 +130,34 @@ pub fn load_database(located: &Located, id: &str, offset: usize) -> Result<Vec<V
     sqlite(&located.path, &sql)
 }
 
+/// The streaming read used by compaction: keyset pagination on rowid. OFFSET
+/// re-scans the skipped prefix on every page, so a giant session's read was
+/// O(n²) in its message count (a 438 MB session took the better part of an
+/// hour per archive). Each returned envelope carries `rowid` — the caller
+/// feeds the maximum back as the next cursor. Rowid order is insertion order,
+/// which is the chronology these tables encode.
+pub fn load_database_after(
+    located: &Located,
+    id: &str,
+    after_rowid: i64,
+) -> Result<Vec<Value>, ReadError> {
+    let path = database_path(&located.path);
+    let sql = if has_table(&path, "session_message")? {
+        format!(
+            "SELECT json_object('rowid',m.rowid,'id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',CASE WHEN m.type='user' THEN json(json_array(json_object('type','text','text',json_extract(m.data,'$.text')))) ELSE COALESCE(NULLIF((SELECT json(json_group_array(json(p.data) ORDER BY p.ordinal)) FROM session_part p WHERE p.message_id=m.id),'[]'),json(json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary')))))) END) FROM session_message m WHERE m.session_id='{id}' AND m.rowid > {after_rowid} ORDER BY m.rowid LIMIT 200"
+        )
+    } else if has_table(&path, "session_part")? {
+        format!(
+            "SELECT json_object('rowid',p.rowid,'id',p.message_id,'message',json_object('role','assistant'),'parts',json(p.data)) FROM session_part p WHERE p.session_id='{id}' AND p.rowid > {after_rowid} ORDER BY p.rowid LIMIT 200"
+        )
+    } else {
+        format!(
+            "SELECT json_object('rowid',m.rowid,'id',m.id,'message',json(m.data),'parts',json((SELECT json_group_array(json(p.data)) FROM (SELECT data FROM part WHERE message_id=m.id ORDER BY time_created,id) p))) FROM message m WHERE m.session_id='{id}' AND m.rowid > {after_rowid} ORDER BY m.rowid LIMIT 200"
+        )
+    };
+    sqlite(&path, &sql)
+}
+
 pub(crate) fn database_path(path: &Path) -> PathBuf {
     if path.is_dir() {
         path.join("opencode.db")
@@ -355,16 +383,16 @@ mod opencode_schema_tests {
         assert_eq!(page.records[1].event["role"], "assistant");
         let reasoning_plus_text = page.records[1].event["content"].as_str().unwrap();
         assert!(
-            reasoning_plus_text.starts_with("[reasoning] ")
+            reasoning_plus_text.starts_with("[reasoning sha256=")
                 && reasoning_plus_text.ends_with("已上架"),
-            "reasoning stays attached to its answer: {reasoning_plus_text}"
+            "reasoning stays attached to its answer as a digest: {reasoning_plus_text}"
         );
         assert!(
             page.records[2].event["content"]
                 .as_str()
                 .unwrap()
-                .starts_with("[tool] "),
-            "tool calls stay in the dialogue record"
+                .starts_with("[tool sha256="),
+            "tool calls stay in the dialogue record as evidence digests"
         );
 
         let events =

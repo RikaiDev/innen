@@ -94,31 +94,41 @@ pub(crate) fn stream_dialogue(
         }
     };
     if located.source == Source::Opencode {
-        let mut cursor = 0;
+        // Keyset streaming: the caller pages by rowid (the envelopes carry
+        // it), so a giant session reads in O(n) instead of O(n²).
+        let mut last_rowid: i64 = 0;
+        let mut emitted: usize = 0;
         loop {
-            let events = sources::load_database(located, id, cursor)?;
+            let events = sources::load_database_after(located, id, last_rowid)?;
             if events.is_empty() {
                 return Ok(());
             }
             let count = events.len();
             for (index, event) in events.into_iter().enumerate() {
-                emit(cursor + index, event)?;
+                if let Some(rowid) = event.get("rowid").and_then(Value::as_i64) {
+                    last_rowid = last_rowid.max(rowid);
+                }
+                emit(emitted + index, event)?;
             }
-            cursor += count;
+            emitted += count;
         }
     }
     if located.source == Source::Kilo {
-        let mut cursor = 0;
+        let mut last_rowid: i64 = 0;
+        let mut emitted: usize = 0;
         loop {
-            let events = sources::kilo_db::load_database(located, id, cursor)?;
+            let events = sources::kilo_db::load_database_after(located, id, last_rowid)?;
             if events.is_empty() {
                 return Ok(());
             }
             let count = events.len();
             for (index, event) in events.into_iter().enumerate() {
-                emit(cursor + index, event)?;
+                if let Some(rowid) = event.get("rowid").and_then(Value::as_i64) {
+                    last_rowid = last_rowid.max(rowid);
+                }
+                emit(emitted + index, event)?;
             }
-            cursor += count;
+            emitted += count;
         }
     }
     if located.source == Source::Freebuff && sources::freebuff::is_desktop_db(path) {

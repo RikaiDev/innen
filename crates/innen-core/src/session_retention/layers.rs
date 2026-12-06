@@ -25,20 +25,7 @@
 use super::*;
 use crate::conversation::compact::{encode, with_guide};
 use crate::conversation::{Page, Record};
-use std::io::Write;
-use std::time::Duration;
 
-/// Native bytes at or above this threshold make a session eligible for the
-/// distilled brief. Smaller sessions keep every word verbatim, which is both
-/// cheap and loss-free, so the AI spend concentrates where the noise is.
-pub(super) const DISTILL_NATIVE_THRESHOLD_BYTES: u64 = 5_000_000;
-/// The environment variable holding the distillation command. The command
-/// receives the distillation input on stdin and writes the brief to stdout.
-pub(super) const DISTILL_COMMAND_ENV: &str = "INNEN_DISTILL_COMMAND";
-/// The distillation command must finish within this budget; a hung command
-/// must not hang the sweep. On timeout the session is archived without a
-/// brief — layered evidence still covers every message.
-const DISTILL_TIMEOUT: Duration = Duration::from_secs(300);
 const DIGEST_HEAD_BYTES: usize = 240;
 const DIGEST_TAIL_BYTES: usize = 120;
 
@@ -146,122 +133,6 @@ fn action_digest(content: &str) -> (String, usize, String, Option<String>) {
     (sha256, bytes, head, tail)
 }
 
-/// The distillation input document: everything the brief is allowed to know,
-/// with source-line citations baked in so the brief can cite audibly.
-pub(super) fn build_distill_input(
-    session_id: &str,
-    source: &str,
-    records: &[LayeredRecord],
-) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "# Session {session_id} ({source}) — distillation input\n\n\
-         Distill this session's MEANING: intent, decisions made (with reasons), \
-         outcomes, and open threads. Cite the source line of every claim as \
-         [line N]; N must be a line present below. Be concise: the brief is \
-         the first thing a future agent reads.\n\n"
-    ));
-    let mut current: Option<Layer> = None;
-    for record in records {
-        if current != Some(record.layer) {
-            current = Some(record.layer);
-            out.push_str(match record.layer {
-                Layer::Intent => "\n## User messages (verbatim)\n",
-                Layer::Reasoning => "\n## Assistant reasoning (verbatim)\n",
-                Layer::Action => "\n## Tool actions (digests)\n",
-            });
-        }
-        match record.layer {
-            Layer::Action => {
-                out.push_str(&format!(
-                    "[line {}] {}\n",
-                    record.line,
-                    record.event["head"].as_str().unwrap_or("")
-                ));
-            }
-            _ => {
-                let content = record.event["content"].as_str().unwrap_or("");
-                out.push_str(&format!("[line {}] {}\n", record.line, first_line(content)));
-            }
-        }
-    }
-    out
-}
-
-fn first_line(content: &str) -> &str {
-    content.lines().next().unwrap_or("")
-}
-
-/// Run the configured distillation command: stdin carries the input document,
-/// stdout must carry the brief. Bounded by [`DISTILL_TIMEOUT`]; on timeout or
-/// failure the session is archived without a brief, never left unarchived.
-pub(super) fn run_distill(input: &str) -> Result<String, String> {
-    let command = std::env::var(DISTILL_COMMAND_ENV).unwrap_or_default();
-    let command = command.trim();
-    if command.is_empty() {
-        return Err(format!("{DISTILL_COMMAND_ENV} is not set"));
-    }
-    let mut child = Command::new(command)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("distill command spawn: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
-    }
-    let started = std::time::Instant::now();
-    loop {
-        match child
-            .try_wait()
-            .map_err(|error| format!("distill wait: {error}"))?
-        {
-            Some(status) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|error| format!("distill output: {error}"))?;
-                if !status.success() {
-                    return Err(format!(
-                        "distill command exited {status}: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ));
-                }
-                return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
-            }
-            None => {
-                if started.elapsed() > DISTILL_TIMEOUT {
-                    let _ = child.kill();
-                    return Err(format!(
-                        "distill command exceeded {}s and was killed",
-                        DISTILL_TIMEOUT.as_secs()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-}
-
-/// Citations in the brief must point at lines this archive actually covers;
-/// a brief citing absent lines is warned about, not trusted.
-pub(super) fn citation_warnings(brief: &str, covered: &[(usize, &str)]) -> Vec<String> {
-    let known: std::collections::BTreeSet<usize> = covered.iter().map(|(line, _)| *line).collect();
-    let mut warnings = Vec::new();
-    for (offset, _) in brief.match_indices("[line ") {
-        let rest = &brief[offset + "[line ".len()..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(line) = digits.parse::<usize>() {
-            if !known.contains(&line) {
-                warnings.push(format!("brief cites absent line {line}"));
-            }
-        }
-    }
-    if !warnings.is_empty() {
-        warnings.truncate(5);
-    }
-    warnings
-}
-
 /// Pack the layered records (plus the optional brief as the leading record)
 /// into the reversible grammar page with its embedded decode guide.
 pub(super) fn pack(
@@ -358,26 +229,6 @@ mod tests {
     }
 
     #[test]
-    fn distill_input_carries_line_citations() {
-        let layered = layered_with(&[(7, "user", "決策是什麼？"), (9, "assistant", "結論如下")]);
-        let input = build_distill_input("ses_x", "opencode", &layered.records);
-        assert!(input.contains("[line 7] 決策是什麼？"), "{input}");
-        assert!(input.contains("[line 9]"), "{input}");
-        assert!(input.contains("Cite the source line"), "{input}");
-    }
-
-    #[test]
-    fn citations_to_absent_lines_are_warned() {
-        let layered = layered_with(&[(7, "user", "real")]);
-        let warnings = citation_warnings(
-            "decided [line 7] then [line 999]",
-            &layered.accounting.covered,
-        );
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("999"));
-    }
-
-    #[test]
     fn the_packed_page_factors_repetitive_sessions_and_embeds_the_guide() {
         // A giant session's shape: many near-identical tool events. The
         // grammar factoring must collapse the repetition and embed the decode
@@ -411,17 +262,6 @@ mod tests {
             text.len() * 4 < raw_equivalent,
             "factoring must compress: {} vs {raw_equivalent}",
             text.len()
-        );
-    }
-
-    #[test]
-    fn an_unset_distill_command_is_a_clean_skip() {
-        // The owner has not configured a distiller: giant sessions archive
-        // layered without a brief instead of failing.
-        let result = run_distill("input");
-        assert!(
-            result.is_err(),
-            "unset command is an error the caller skips"
         );
     }
 }

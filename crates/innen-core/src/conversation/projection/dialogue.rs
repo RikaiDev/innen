@@ -25,11 +25,11 @@ pub(super) fn text(value: &Value) -> String {
     }
 }
 
-/// OpenCode/Kilo part arrays: text parts become their text; every other part
-/// (tool calls, reasoning, attachments) is preserved as one compact JSON line
-/// instead of being dropped — the 2026-12-05 compacts lost exactly this
-/// content and were still attested as complete. A plain string part (the
-/// inline fallback) passes through as-is.
+/// OpenCode/Kilo part arrays: text parts become their text; tool and other
+/// non-text parts are compressed to evidence digests (sha256 + head) — the
+/// layered archive's compression comes from digesting noise, never from
+/// dropping occurrences. A plain string part (the inline fallback) passes
+/// through as-is.
 fn opencode_parts_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -41,7 +41,13 @@ fn opencode_parts_text(value: &Value) -> String {
                     let text = part.get("text").and_then(Value::as_str)?;
                     return Some(text.to_string());
                 }
-                Some(format!("[{kind}] {part}"))
+                let rendered = part.to_string();
+                let sha256 = crate::ids::sha256_hex(rendered.as_bytes());
+                let head: String = rendered.chars().take(200).collect();
+                Some(format!(
+                    "[{kind} sha256={sha256} bytes={}] {head}",
+                    rendered.len()
+                ))
             })
             .collect::<Vec<_>>()
             .join("\n"),
