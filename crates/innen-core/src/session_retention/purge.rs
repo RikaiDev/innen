@@ -14,11 +14,19 @@ pub fn purge(
     let id = sources::validate_id(session_id).map_err(|error| Error::Proof(error.to_string()))?;
     let candidates = find_all_candidates(Some(source), source_root)
         .map_err(|error| Error::Conversation(error.to_string()))?;
+    let events_with_text = crate::session_retention::support::load_journal_events_with_text(root)?;
     let candidate = candidates
         .iter()
         .find(|candidate| candidate.id == id)
         .ok_or_else(|| Error::Proof(format!("session not found: {}:{id}", source.as_str())))?;
-    purge_candidate(root, candidate, &candidates, source_root, execute)
+    purge_candidate(
+        root,
+        candidate,
+        &candidates,
+        source_root,
+        execute,
+        &events_with_text,
+    )
 }
 
 /// Purge one session of an already enumerated store (see [`inventory_of`]).
@@ -28,6 +36,7 @@ pub(super) fn purge_candidate(
     store: &[Candidate],
     source_root: Option<&Path>,
     execute: bool,
+    events: &[(String, Value)],
 ) -> Result<PurgeReceipt, Error> {
     let source = candidate.source;
     let session_id = candidate.id.as_str();
@@ -47,7 +56,10 @@ pub(super) fn purge_candidate(
         None
     };
     let assessment = match assess_candidate_with_graph(
-        &load_session_graph(root, candidate.id.as_str())?,
+        &crate::session_retention::support::session_graph_from_events(
+            events,
+            candidate.id.as_str(),
+        ),
         candidate,
     ) {
         Ok(assessment) => assessment,

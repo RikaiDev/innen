@@ -49,7 +49,10 @@ pub(super) fn hard_links(targets: &[PathBuf]) -> (u64, u64) {
 pub(crate) fn load_journal_events_cached(root: &Path) -> Result<Vec<Value>, Error> {
     let journal = root.join(".innen").join("journal.jsonl");
     if !journal.is_file() {
-        return Err(Error::Journal("knowledge journal unavailable".into()));
+        // A fresh knowledge base: no journal, no events. (task_entry checks
+        // journal presence itself and reports its own error; the retention
+        // paths treat a missing journal as an empty graph.)
+        return Ok(Vec::new());
     }
     let meta = fs::metadata(&journal).map_err(|error| io(&journal, error))?;
     let journal_len = meta.len();
@@ -131,51 +134,79 @@ pub(super) fn load_graph(root: &Path) -> Result<crate::graph::Materialized, Erro
     Ok(materialize(&events, None, false))
 }
 
-/// The graph of ONE session, read by streaming the journal and keeping only
-/// the events that mention it. The full-graph load re-reads and
-/// re-materializes the entire journal per candidate — at 104 MB and 325
-/// candidates that was hours of pure I/O (the 2026-12-05 hang). The filter is
-/// exact: ids are unique strings, so a journal line mentioning this id
-/// belongs to this session; materialize() applies the same ops it applies to
-/// the full stream, so the per-session graph carries exactly the nodes and
-/// edges the assessments read.
-pub(super) fn load_session_graph(
-    root: &Path,
+/// The graph of ONE session, filtered from pre-serialized journal events.
+/// The full-graph load re-reads and re-materializes the entire journal per
+/// candidate — at 104 MB and 325 candidates that was hours of pure I/O (the
+/// 2026-12-05 hang). The filter is exact: ids are unique strings, so an event
+/// whose serialized form mentions this id belongs to this session (bare id —
+/// composite node ids like `compact-transcript:<source>:<id>` embed it
+/// unquoted); materialize() applies the same ops it applies to the full
+/// stream, so the per-session graph carries exactly the nodes and edges the
+/// assessments read.
+pub(crate) fn session_graph_from_events(
+    events: &[(String, Value)],
     session_id: &str,
-) -> Result<crate::graph::Materialized, Error> {
-    use std::io::BufRead;
-    let journal = root.join(".innen").join("journal.jsonl");
-    if !journal.exists() {
-        // A fresh knowledge base has no journal yet: the per-session graph is
-        // empty, exactly like the full load's first run.
-        return Ok(materialize(&[], None, false));
-    }
-    let file = fs::File::open(&journal).map_err(|error| io(&journal, error))?;
-    // The bare id, unquoted: it appears both as a quoted session_id value and
-    // embedded inside composite node ids (compact-transcript:<source>:<id>).
-    let needle = session_id.to_string();
-    let mut events = Vec::new();
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line.map_err(|error| io(&journal, error))?;
-        if !line.contains(&needle) {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
-            // A corrupted line cannot be attributed to any session; the full
-            // load's quarantine scan handles it on the next open.
-            continue;
-        };
-        events.push(json!({
-            "op": entry.get("op").cloned().unwrap_or(Value::Null),
-            "payload": entry.get("payload").cloned().unwrap_or(Value::Null),
-            "observed_utc": entry.get("observed_utc").cloned().unwrap_or(Value::Null),
-        }));
-    }
-    Ok(materialize(&events, None, false))
+) -> crate::graph::Materialized {
+    let scoped: Vec<Value> = events
+        .iter()
+        .filter(|(text, _)| text.contains(session_id))
+        .map(|(_, event)| event.clone())
+        .collect();
+    materialize(&scoped, None, false)
+}
+
+/// The journal events with their serialized forms, cached against the
+/// journal's own state — the sweep loads this once and filters per candidate.
+pub(crate) fn load_journal_events_with_text(root: &Path) -> Result<Vec<(String, Value)>, Error> {
+    let events = load_journal_events_cached(root)?;
+    Ok(events
+        .into_iter()
+        .map(|event| {
+            let text = serde_json::to_string(&event).unwrap_or_default();
+            (text, event)
+        })
+        .collect())
 }
 
 pub(super) fn io(path: &Path, error: impl std::fmt::Display) -> Error {
     Error::Io(path.display().to_string(), error.to_string())
+}
+
+/// The journal events appended after `from_offset` (the journal is
+/// append-only, so a seek-and-read tail is exact), paired with their
+/// serialized forms — the same shape [`load_journal_events_with_text`]
+/// returns, so a sweep can fold the delta into its in-memory event list.
+pub(crate) fn read_journal_tail(
+    root: &Path,
+    from_offset: u64,
+) -> Result<Vec<(String, Value)>, Error> {
+    use std::io::{BufRead, Seek};
+    let journal = root.join(".innen").join("journal.jsonl");
+    if !journal.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut file = fs::File::open(&journal).map_err(|error| io(&journal, error))?;
+    file.seek(std::io::SeekFrom::Start(from_offset))
+        .map_err(|error| io(&journal, error))?;
+    let mut pairs = Vec::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.map_err(|error| io(&journal, error))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let text = line;
+        let event = json!({
+            "id": entry.get("id").cloned().unwrap_or(Value::Null),
+            "op": entry.get("op").cloned().unwrap_or(Value::Null),
+            "payload": entry.get("payload").cloned().unwrap_or(Value::Null),
+            "observed_utc": entry.get("observed_utc").cloned().unwrap_or(Value::Null),
+        });
+        pairs.push((text, event));
+    }
+    Ok(pairs)
 }
 
 /// Record one retrieval into `.innen/query-telemetry.jsonl`: the query, its

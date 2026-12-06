@@ -58,7 +58,7 @@ use inventory::inventory_of;
 use purge::purge_candidate;
 pub(crate) use support::load_journal_events_cached;
 pub use support::record_query_telemetry;
-use support::{hard_links, io, load_graph, load_session_graph};
+use support::{hard_links, io, load_graph};
 use types::{
     TargetIdentity, BLOCKER_ACTIVITY_UNKNOWN, BLOCKER_ASSESSMENT_ERROR,
     BLOCKER_ATTESTATION_MISSING, BLOCKER_CHILD_SESSIONS, BLOCKER_KNOWLEDGE_MISSING, SCHEMA,

@@ -705,7 +705,7 @@ fn compaction_journals_its_conversation_node_when_unseeded() {
         project: None,
         parent_id: None,
     };
-    let record = compact_and_attest(kb.path(), &candidate).unwrap();
+    let record = compact_and_attest(kb.path(), &candidate, &[]).unwrap();
 
     let entries = Journal::open(kb.path()).unwrap().read_all().unwrap();
     let conversation_id = format!("conversation:claude:{ID}");

@@ -38,6 +38,7 @@ pub struct CompactRecord {
 pub(super) fn compact_and_attest(
     root: &Path,
     candidate: &Candidate,
+    events: &[(String, Value)],
 ) -> Result<CompactRecord, Error> {
     let before = bundle(candidate)?;
     match assess_activity(candidate, &before.targets) {
@@ -168,7 +169,8 @@ pub(super) fn compact_and_attest(
         session_closed: true,
         latest_checkpoint: latest_checkpoint.as_ref(),
     })?;
-    let mut graph = load_session_graph(root, &candidate.id)?;
+    let mut graph =
+        crate::session_retention::support::session_graph_from_events(events, &candidate.id);
     // `write_compressed_conversation` inserts the conversation node into the
     // in-memory graph without journaling it. Snapshot journal-backed presence
     // first: checking after the write always sees the node as present and

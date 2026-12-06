@@ -114,6 +114,14 @@ pub fn sweep(
         }
         depth
     };
+    // The journal events (with their serialized forms) load ONCE per sweep:
+    // per-candidate session graphs filter from this in memory instead of
+    // re-streaming the 104 MB journal per candidate (the O(N×size) storm).
+    let mut events_with_text =
+        crate::session_retention::support::load_journal_events_with_text(root)?;
+    let journal_path = root.join(".innen").join("journal.jsonl");
+    let mut journal_offset = fs::metadata(&journal_path).map(|m| m.len()).unwrap_or(0);
+
     let mut work: Vec<Assessment> = assessments
         .into_iter()
         .filter(|item| item.eligible || only_missing_extraction(item))
@@ -165,11 +173,28 @@ pub fn sweep(
                     ))
                 })?;
             if needs_compact {
-                let record = compact_and_attest(root, candidate)?;
+                let record = compact_and_attest(root, candidate, &events_with_text)?;
+                // The compaction just journaled its nodes: fold the journal
+                // tail into the in-memory events so the purge-time assessment
+                // sees the fresh attestation.
+                let current_len = fs::metadata(&journal_path).map(|m| m.len()).unwrap_or(0);
+                if current_len > journal_offset {
+                    let tail = support::read_journal_tail(root, journal_offset)?;
+                    events_with_text.extend(tail);
+                    journal_offset = current_len;
+                }
                 compact_bytes = Some(record.bytes);
                 native_bytes = record.source_bytes;
             }
-            purge_candidate(root, candidate, &store, source_root, true).map(|_| ())
+            purge_candidate(
+                root,
+                candidate,
+                &store,
+                source_root,
+                true,
+                &events_with_text,
+            )
+            .map(|_| ())
         })();
         if let Some(bytes) = compact_bytes {
             receipt.compacted += 1;

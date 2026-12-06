@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.26.5] - 2026-12-06
+
+### Changed
+
+- The **journal events load once per sweep** (with their serialized forms),
+  and each compaction folds the journal tail back in — the per-candidate
+  session graphs now filter from memory instead of re-streaming the whole
+  journal per candidate. At 104 MB × 2,092 candidates that O(N×size) storm
+  was the second multi-hour retention bottleneck, found the moment the v0.26.4
+  keyset fix moved the wall. A missing journal is an empty graph (fresh KB),
+  not an error. (#1)
+
+## [0.26.4] - 2026-12-06
+
+### Changed
+
+- **Keyset pagination** for the streaming reads (per generation: spine,
+  parts-only, v1) — OFFSET re-scanned the skipped prefix on every page, so a
+  giant session's read was O(n²) in its message count (a 438 MB session took
+  the better part of an hour per archive; rowid-keyset reads are O(n)).
+- **Tool/reasoning part bodies compress to evidence digests** (sha256 + head)
+  in the dialogue projection — the archive keeps the action and its audit
+  hash; repeated build logs and echoed files finally compress.
+
+### Fixed
+
+- The **injected-context curation** dedupes the checkpoint history by
+  session and reads each session's latest record — the append-only history
+  kept stale active records alive after a later completion superseded them.
+- The external distillation hook is removed: the engine stays self-contained
+  (small/stable/fast, zero-token); meaning briefs belong to the agent layer,
+  generated from the L1/L2 archives outside the sweep. (#1)
+
 ## [0.26.3] - 2026-12-06
 
 ### Fixed
