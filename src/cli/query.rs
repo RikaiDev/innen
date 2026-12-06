@@ -173,6 +173,9 @@ pub(super) fn cmd_query(root: &std::path::Path, format: &str, args: &QueryArgs) 
         };
         match innen_core::task_entry::task_entry(root, &options) {
             Ok(mut out) => {
+                // Retrieval telemetry: feeds the JEV-style verification head's
+                // training corpus. Best effort; never fails a read.
+                innen_core::session_retention::record_query_telemetry(root, &q, &out);
                 if out["resolution"] == "missing" {
                     let discovery = super::local_discovery::discover(
                         &q,

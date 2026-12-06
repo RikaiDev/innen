@@ -54,6 +54,7 @@ pub use types::{
 
 use inventory::inventory_of;
 use purge::purge_candidate;
+pub use support::record_query_telemetry;
 use support::{hard_links, io, load_graph, load_session_graph};
 use types::{
     TargetIdentity, BLOCKER_ACTIVITY_UNKNOWN, BLOCKER_ASSESSMENT_ERROR,

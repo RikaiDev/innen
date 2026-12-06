@@ -3,6 +3,7 @@
 //! links left behind by other tools.
 
 use super::*;
+use std::io::Write;
 
 /// Hot-session window boundary: anything modified at or after this instant is
 /// still inside the retention window.
@@ -92,4 +93,59 @@ pub(super) fn load_session_graph(
 
 pub(super) fn io(path: &Path, error: impl std::fmt::Display) -> Error {
     Error::Io(path.display().to_string(), error.to_string())
+}
+
+/// Record one retrieval into `.innen/query-telemetry.jsonl`: the query, its
+/// hits and scores. This file is the training corpus for the JEV-style
+/// retrieval verification head (#1) — implicit feedback accumulates here, so
+/// the tiny relevance head can eventually be trained from what the owner's
+/// own searches actually surfaced and used. Deliberately NOT a journal op:
+/// the journal is the knowledge base's provenance ledger with a closed op
+/// contract; retrieval telemetry is training data with its own lifecycle.
+/// Best effort — an unwritable telemetry file never fails a read.
+pub fn record_query_telemetry(root: &Path, query: &str, output: &Value) {
+    let dir = root.join(".innen");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("query-telemetry.jsonl");
+    let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| io(&path, error))
+    else {
+        return;
+    };
+    let hits: Vec<Value> = output
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    json!({
+                        "id": row.get(0),
+                        "kind": row.get(1),
+                        "label": row.get(2),
+                        "score": row.get(3),
+                        "status": row.get(4),
+                        "why": row.get(5),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let record = json!({
+        "observed_utc": observed_utc_now(),
+        "user_request": query,
+        "view": "task_context_entry",
+        "total": output.get("total"),
+        "resolution": output.get("resolution"),
+        "hits": hits,
+    });
+    let Ok(mut encoded) = serde_json::to_vec(&record) else {
+        return;
+    };
+    encoded.push(b'\n');
+    let _ = file.write_all(&encoded);
 }

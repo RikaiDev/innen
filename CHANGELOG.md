@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.25.1] - 2026-12-06
+
+### Added
+
+- Retrieval telemetry: every `innen query` lands in
+  `.innen/query-telemetry.jsonl` with its hits and scores — the accumulating
+  training corpus for the JEV-style retrieval verification head (#1). The
+  record is deliberately not a journal op (searches never grow the graph),
+  best effort (an unwritable telemetry file never fails a read), and lives
+  under the gitignored `.innen/`.
+
 ## [0.25.0] - 2026-12-06
 
 ### Added
