@@ -34,6 +34,12 @@ pub fn node_searchable_text(node: &Value) -> String {
     if !body.is_empty() {
         parts.push(body);
     }
+    // Exchange nodes carry the user's intent — the retrieval key for
+    // history lookup (v0.26.0).
+    let intent = node_text(node, "intent");
+    if !intent.is_empty() {
+        parts.push(intent);
+    }
     if let Some(s) = node.get("summary").and_then(|v| v.as_str()) {
         if !s.is_empty() {
             parts.push(s);

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.26.0] - 2026-12-06
+
+### Added
+
+- Exchange nodes: one graph node per user turn
+  (`exchange:{source}:{session_id}:{line}`), written at compaction with the
+  intent verbatim, the response's leading line, and the action count, wired
+  `PART_OF` the conversation. Exchange nodes are indexed for intent-keyed
+  retrieval (`node_searchable_text` covers `intent`) — the graph now answers
+  "which exchange addressed this intent" at exchange granularity instead of
+  session granularity. (#1)
+
 ## [0.25.1] - 2026-12-06
 
 ### Added

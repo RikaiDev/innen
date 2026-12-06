@@ -64,7 +64,7 @@ pub(super) fn compact_and_attest(
     };
 
     let mut warnings: Vec<String> = Vec::new();
-    let result = (|| -> Result<(u64, usize, usize, String), Error> {
+    let result = (|| -> Result<(u64, usize, usize, layers::Layered, String), Error> {
         // Layered build: intent and reasoning verbatim, tool actions as
         // evidence digests (owner contract 2026-12-05, #1).
         let mut layered = layers::Layered::default();
@@ -127,9 +127,15 @@ pub(super) fn compact_and_attest(
         let bytes = encoded.len() as u64;
         let messages = layered.records.len() + usize::from(brief.is_some());
         file.sync_all().map_err(|error| io(&partial, error))?;
-        Ok((bytes, messages, user_messages, hex(&hasher.finalize())))
+        Ok((
+            bytes,
+            messages,
+            user_messages,
+            layered,
+            hex(&hasher.finalize()),
+        ))
     })();
-    let (bytes, messages, user_messages, sha256) = match result {
+    let (bytes, messages, user_messages, layered, sha256) = match result {
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_file(&partial);
@@ -233,6 +239,87 @@ pub(super) fn compact_and_attest(
         "edge.assert",
         json!({"from": node_id, "type": "DERIVED_FROM", "to": conversation_id}),
     )?;
+
+    // Exchange nodes: one per user turn — the retrieval granularity of the
+    // graph (v0.26.0, #1). The intent is verbatim; the response is the last
+    // reasoning line's leading text with a pointer back to the archive, so
+    // nodes stay small and the full exchange loads on demand.
+    struct ExchangeDraft {
+        open_line: usize,
+        intent: Value,
+        response: Option<Value>,
+        response_line: usize,
+        actions: usize,
+    }
+    let mut exchanges: Vec<ExchangeDraft> = Vec::new();
+    for record in &layered.records {
+        match record.layer {
+            layers::Layer::Intent => exchanges.push(ExchangeDraft {
+                open_line: record.line,
+                intent: record.event.clone(),
+                response: None,
+                response_line: record.line,
+                actions: 0,
+            }),
+            layers::Layer::Reasoning => match exchanges.last_mut() {
+                Some(last) => {
+                    last.response = Some(record.event.clone());
+                    last.response_line = record.line;
+                }
+                None => exchanges.push(ExchangeDraft {
+                    open_line: record.line,
+                    intent: record.event.clone(),
+                    response: Some(record.event.clone()),
+                    response_line: record.line,
+                    actions: 0,
+                }),
+            },
+            layers::Layer::Action => match exchanges.last_mut() {
+                Some(last) => last.actions += 1,
+                None => exchanges.push(ExchangeDraft {
+                    open_line: record.line,
+                    intent: json!({}),
+                    response: None,
+                    response_line: record.line,
+                    actions: 1,
+                }),
+            },
+        }
+    }
+    for exchange in &exchanges {
+        let exchange_id = format!("exchange:{source}:{}:{}", candidate.id, exchange.open_line);
+        let response = exchange
+            .response
+            .as_ref()
+            .and_then(|event| event["content"].as_str())
+            .map(|content| {
+                content
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            });
+        append(
+            "node.upsert",
+            json!({
+                "id": exchange_id,
+                "type": "Exchange",
+                "label": format!("exchange {source}:{}:{}", candidate.id, exchange.open_line),
+                "intent": exchange.intent["content"].as_str().unwrap_or(""),
+                "response": response,
+                "response_line": exchange.response_line,
+                "actions": exchange.actions,
+                "session_id": candidate.id,
+                "provenance": "innen layered compaction",
+            }),
+        )?;
+        append(
+            "edge.assert",
+            json!({"from": exchange_id, "type": "PART_OF", "to": conversation_id}),
+        )?;
+    }
     append(
         "node.upsert",
         json!({

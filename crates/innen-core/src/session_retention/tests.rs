@@ -660,6 +660,24 @@ fn sweep_compacts_an_unattested_closed_session_then_purges_it() {
         run.compact_bytes_written,
         fs::metadata(&compact).unwrap().len()
     );
+
+    // Exchange nodes: one per user turn, indexed for intent-keyed retrieval
+    // (v0.26.0). The journal carries the node and its PART_OF edge.
+    let journal_text = std::fs::read_to_string(kb.path().join(".innen/journal.jsonl")).unwrap();
+    let exchange_id = format!("exchange:claude:{ID}:1");
+    assert!(
+        journal_text.contains(&format!("\"id\":\"{exchange_id}\"")),
+        "an exchange node is journaled for the user turn"
+    );
+    assert!(
+        journal_text.contains("\"intent\":\"question\""),
+        "the exchange carries the user's intent verbatim"
+    );
+    assert!(
+        journal_text.contains(&format!("\"from\":\"{exchange_id}\""))
+            && journal_text.contains("\"type\":\"PART_OF\""),
+        "the exchange is wired to its conversation"
+    );
 }
 
 #[test]
