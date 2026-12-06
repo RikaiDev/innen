@@ -13,7 +13,7 @@ use tantivy::{doc, Index, TantivyDocument};
 
 use crate::graph::materialize;
 use crate::index::{ensure_tokenizer, schema};
-use crate::journal::{observed_utc_now, Journal};
+use crate::journal::observed_utc_now;
 
 use super::admission::{has_all_search_terms, has_entity_anchor, literal_candidate_scores};
 use super::budget::fit_to_budget;
@@ -38,18 +38,11 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         return Err("knowledge journal unavailable; supply --root <knowledge-base>".into());
     }
 
-    let journal = Journal::open(root).map_err(|e| e.to_string())?;
-    let entries = journal.read_all().map_err(|e| e.to_string())?;
-    let events: Vec<Value> = entries
-        .iter()
-        .map(|e| {
-            json!({
-                "op": e.op,
-                "payload": e.payload,
-                "observed_utc": e.observed_utc,
-            })
-        })
-        .collect();
+    // The parsed journal events are cached against the journal's own state:
+    // the expensive read-and-parse runs only when the journal changes, and
+    // the materialize below keeps its own as_of semantics.
+    let events: Vec<Value> =
+        crate::session_retention::load_journal_events_cached(root).map_err(|e| e.to_string())?;
 
     let as_of = options.as_of.clone().unwrap_or_else(observed_utc_now);
     let materialized = materialize(&events, Some(&as_of), options.include_expired);
@@ -335,22 +328,24 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
                     .get(&id)
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
-                let history: Vec<Value> = entries
+                let history: Vec<Value> = events
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        (e.op == "node.upsert" && node_text(&e.payload, "id") == id)
-                            || (matches!(e.op.as_str(), "edge.assert" | "edge.retract")
-                                && (node_text(&e.payload, "from") == id
-                                    || node_text(&e.payload, "to") == id))
+                        (e["op"] == "node.upsert" && node_text(&e["payload"], "id") == id)
+                            || (matches!(
+                                e["op"].as_str(),
+                                Some("edge.assert") | Some("edge.retract")
+                            ) && (node_text(&e["payload"], "from") == id
+                                || node_text(&e["payload"], "to") == id))
                     })
                     .map(|(i, e)| {
                         json!({
                             "line": i + 1,
-                            "event": e.id,
-                            "at": e.observed_utc,
-                            "op": e.op,
-                            "payload": e.payload,
+                            "event": e["id"],
+                            "at": e["observed_utc"],
+                            "op": e["op"],
+                            "payload": e["payload"],
                         })
                     })
                     .collect();

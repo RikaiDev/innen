@@ -37,6 +37,89 @@ pub(super) fn hard_links(targets: &[PathBuf]) -> (u64, u64) {
     (links, bytes)
 }
 
+/// The parsed journal events, cached against the journal's own state.
+///
+/// Every query re-read and re-parsed the entire journal (104 MB, ~100k
+/// events) before it could materialize anything — minutes per query on a
+/// large knowledge base. The journal is append-only, so its parsed events
+/// can be cached keyed by the journal's length and mtime: a cache hit skips
+/// straight to the parsed events, a changed journal rebuilds the cache.
+/// Semantics are unchanged — the caller still materializes per its own
+/// `as_of` — only the read and parse are skipped.
+pub(crate) fn load_journal_events_cached(root: &Path) -> Result<Vec<Value>, Error> {
+    let journal = root.join(".innen").join("journal.jsonl");
+    if !journal.is_file() {
+        return Err(Error::Journal("knowledge journal unavailable".into()));
+    }
+    let meta = fs::metadata(&journal).map_err(|error| io(&journal, error))?;
+    let journal_len = meta.len();
+    let journal_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+
+    let innen_dir = root.join(".innen");
+    let cache_meta = innen_dir.join("journal-events-cache.meta.json");
+    let cache_data = innen_dir.join("journal-events-cache.json");
+
+    if journal_len > 0 {
+        if let Ok(meta_text) = fs::read_to_string(&cache_meta) {
+            let cache_valid =
+                serde_json::from_str::<Value>(&meta_text)
+                    .ok()
+                    .is_some_and(|stored| {
+                        stored.get("journal_len").and_then(Value::as_u64) == Some(journal_len)
+                            && stored.get("journal_mtime").and_then(Value::as_u64)
+                                == Some(journal_mtime)
+                    });
+            if cache_valid {
+                if let Ok(bytes) = fs::read(&cache_data) {
+                    if let Ok(events) = serde_json::from_slice::<Vec<Value>>(&bytes) {
+                        return Ok(events);
+                    }
+                }
+            }
+        }
+    }
+
+    // Cache miss: the authoritative path. Journal::open runs its quarantine
+    // scan; read_all parses every line.
+    let handle = Journal::open(root).map_err(|error| Error::Journal(error.to_string()))?;
+    let events: Vec<Value> = handle
+        .read_all()
+        .map_err(|error| Error::Journal(error.to_string()))?
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "op": entry.op,
+                "payload": entry.payload,
+                "observed_utc": entry.observed_utc,
+            })
+        })
+        .collect();
+
+    // Best-effort cache write. Serialize first, then swap the files into
+    // place so a partial write is never mistaken for a valid cache.
+    if let Ok(data) = serde_json::to_vec(&events) {
+        let data_tmp = innen_dir.join("journal-events-cache.json.tmp");
+        let meta_tmp = innen_dir.join("journal-events-cache.meta.json.tmp");
+        if fs::write(&data_tmp, &data).is_ok()
+            && fs::write(
+                &meta_tmp,
+                json!({"journal_len": journal_len, "journal_mtime": journal_mtime}).to_string(),
+            )
+            .is_ok()
+        {
+            let _ = fs::rename(&data_tmp, &cache_data);
+            let _ = fs::rename(&meta_tmp, &cache_meta);
+        }
+    }
+    Ok(events)
+}
+
 pub(super) fn load_graph(root: &Path) -> Result<crate::graph::Materialized, Error> {
     let journal = Journal::open(root).map_err(|error| Error::Journal(error.to_string()))?;
     let events = journal
