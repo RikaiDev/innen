@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "innen"
-version = "0.26.0"
+version = "0.26.2"
 dependencies = [
  "assert_cmd",
  "clap",

@@ -196,5 +196,12 @@ pub fn sweep(
             detail,
         });
     }
+
+    // The dreaming promote step: after the sweep, re-curate the injected
+    // layer from the active checkpoints (owner contract 2026-12-05, #1).
+    // Best effort — a failed curation never fails the sweep.
+    if let Err(error) = crate::session_retention::injected::write_injected_context(root) {
+        eprintln!("warning: injected-context curation failed: {error}");
+    }
     Ok(receipt)
 }

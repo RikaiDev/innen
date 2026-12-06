@@ -107,6 +107,15 @@ pub(super) fn cmd_unfinished(format: &str, args: &UnfinishedArgs) -> i32 {
         ) {
             Ok(candidates) => {
                 if is_human(format) {
+                    // The injected layer rides on this command: the idle sweep
+                    // curates it, every session start reads it (the seamless
+                    // handover contract, #1).
+                    if let Some(injected) =
+                        innen_core::session_retention::read_injected_context(&project_dir)
+                    {
+                        println!("{injected}");
+                        println!();
+                    }
                     print_coverage_summary(&source_filter);
                     if candidates.is_empty() {
                         println!(

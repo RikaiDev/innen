@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.26.2] - 2026-12-06
+
+### Fixed
+
+- The version string: the v0.26.1 release binaries were built from a
+  Cargo.toml that still read 0.26.0 — the release chain tagged without the
+  bump step. This release's binary reports its true version. (The v0.26.1
+  content — retrieval telemetry — is unchanged and correct.)
+
 ## [0.26.0] - 2026-12-06
 
 ### Added

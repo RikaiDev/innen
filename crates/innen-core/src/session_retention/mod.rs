@@ -31,6 +31,7 @@ mod attest;
 mod compact;
 mod delete_adapter;
 mod idle;
+mod injected;
 mod inventory;
 mod layers;
 mod policy;
@@ -52,6 +53,7 @@ pub use types::{
     Assessment, Attestation, Error, InventorySourceSummary, InventorySummary, PurgeReceipt,
 };
 
+pub use injected::read_injected_context;
 use inventory::inventory_of;
 use purge::purge_candidate;
 pub(crate) use support::load_journal_events_cached;
