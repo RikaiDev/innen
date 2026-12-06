@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.26.3] - 2026-12-06
+
+### Fixed
+
+- The injected-context curation dedupes the checkpoint history by session
+  and reads only each session's latest record: the append-only history kept
+  stale active records alive after a later completion superseded them, so
+  the injected layer listed finished work.
+
 ## [0.26.2] - 2026-12-06
 
 ### Fixed

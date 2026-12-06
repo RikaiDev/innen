@@ -31,22 +31,33 @@ pub(crate) fn write_injected_context(root: &Path) -> Result<Option<PathBuf>, Err
     let Ok(text) = fs::read_to_string(&checkpoints_path) else {
         return Ok(None);
     };
-    let mut active: Vec<(String, Value)> = Vec::new();
+    // The checkpoint history is append-only: the LATEST record per session is
+    // its current state. Reading raw lines would resurrect stale active
+    // records that a later completion already superseded.
+    let mut latest: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
     for line in text.lines() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if record.get("status").and_then(Value::as_str) == Some("active") {
-            active.push((
+        let Some(session) = record.get("session").and_then(Value::as_str) else {
+            continue;
+        };
+        latest.insert(session.to_string(), record);
+    }
+    let mut active: Vec<(String, Value)> = latest
+        .into_iter()
+        .filter(|(_, record)| record.get("status").and_then(Value::as_str) == Some("active"))
+        .map(|(_session, record)| {
+            (
                 record
                     .get("updated_at")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
                 record,
-            ));
-        }
-    }
+            )
+        })
+        .collect();
     active.sort_by(|a, b| b.0.cmp(&a.0));
     if active.is_empty() {
         return Ok(None);
@@ -130,9 +141,9 @@ mod tests {
         fs::write(
             innen_dir.join("checkpoints.jsonl"),
             concat!(
-                "{\"status\":\"active\",\"objective\":\"舊工作\",\"project\":\"/p1\",\"next_action\":\"等 A\",\"updated_at\":\"2026-12-05T00:00:00Z\"}\n",
-                "{\"status\":\"active\",\"objective\":\"新工作\",\"project\":\"/p2\",\"next_action\":\"做 B\",\"updated_at\":\"2026-12-06T00:00:00Z\"}\n",
-                "{\"status\":\"completed\",\"objective\":\"已完成\",\"project\":\"/p3\",\"next_action\":\"\",\"updated_at\":\"2026-12-06T01:00:00Z\"}\n"
+                "{\"session\":\"ses_old\",\"status\":\"active\",\"objective\":\"舊工作\",\"project\":\"/p1\",\"next_action\":\"等 A\",\"updated_at\":\"2026-12-05T00:00:00Z\"}\n",
+                "{\"session\":\"ses_new\",\"status\":\"active\",\"objective\":\"新工作\",\"project\":\"/p2\",\"next_action\":\"做 B\",\"updated_at\":\"2026-12-06T00:00:00Z\"}\n",
+                "{\"session\":\"ses_done\",\"status\":\"completed\",\"objective\":\"已完成\",\"project\":\"/p3\",\"next_action\":\"\",\"updated_at\":\"2026-12-06T01:00:00Z\"}\n"
             ),
         )
         .unwrap();
@@ -165,7 +176,7 @@ mod tests {
         let mut lines = String::new();
         for i in 0..400 {
             lines.push_str(&format!(
-                "{{\"status\":\"active\",\"objective\":\"工作 {i} 很長很長很長很長很長很長\",\"project\":\"/p\",\"next_action\":\"下一步 {i}\",\"updated_at\":\"2026-12-0{}T00:00:00Z\"}}\n",
+                "{{\"session\":\"ses_{i}\",\"status\":\"active\",\"objective\":\"工作 {i} 很長很長很長很長很長很長\",\"project\":\"/p\",\"next_action\":\"下一步 {i}\",\"updated_at\":\"2026-12-0{}T00:00:00Z\"}}\n",
                 i % 9
             ));
         }
