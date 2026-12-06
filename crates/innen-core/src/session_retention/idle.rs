@@ -4,21 +4,40 @@
 //! a program someone is using, yet it must also always finish on its own —
 //! waiting for an external resume could starve it forever. So the sweep
 //! manages itself: at start it demotes its own CPU and disk-I/O priority to
-//! the background class, and between sessions it reads the kernel's
-//! memory-pressure level and sleeps while the host is under pressure. The
-//! repo forbids unsafe code, so both operations go through the platform's own
-//! command-line tools (`taskpolicy`, `sysctl`, `renice`) instead of libc.
-//! Under pressure a demoted process is the first thing the kernel pages out,
-//! so backing off yields the machine instead of fighting for it; when the
-//! host recovers the sweep simply continues.
+//! the background class, and between sessions it honours the ruling's own
+//! pause criteria — memory pressure RISING or swap RAPIDLY GROWING — by
+//! backing off, and resumes the moment the pressure clears. A pressure level
+//! that has been sitting at warn for hours is steady state, not an event:
+//! backing off 30 s before every session of a 2,000-session run spent the
+//! run's whole wall clock asleep (measured 2026-12-06: 96 sessions in
+//! 50 minutes with the code itself ready for seconds per session), so steady
+//! warn proceeds under the background-class demotion, which is what actually
+//! keeps running programs responsive. Critical always backs off. Every pause
+//! sleeps in [`QUANTUM`] steps and re-checks the kernel, so a transient spike
+//! costs seconds instead of the full cap, and each pause stays bounded —
+//! the sweep always finishes on its own. (Refinement ruled by the owner
+//! 2026-12-06: quantized re-check.) The repo forbids unsafe code, so all
+//! platform reads go through command-line tools (`sysctl`, `taskpolicy`,
+//! `renice`) and /proc files instead of libc.
 
 use super::*;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// Sleep inserted before the next session at the kernel's warn level.
+/// Re-check step: every pause sleeps this long, then re-reads the kernel.
+const QUANTUM: Duration = Duration::from_secs(2);
+/// Longest single pause at the kernel's warn level.
 const PRESSURE_BACKOFF: Duration = Duration::from_secs(30);
-/// Sleep at the critical level.
+/// Longest single pause at the critical level.
 const CRITICAL_BACKOFF: Duration = Duration::from_secs(120);
+/// Swap growth between two consecutive observations that counts as "rapidly
+/// growing" — the ruling's second pause criterion.
+const RAPID_SWAP_GROWTH_MB: u64 = 512;
+
+/// The previous observation (pressure level, swap-used MB) so a pause can
+/// tell pressure that ROSE from pressure that has been sitting at the same
+/// level for hours.
+static LAST_OBSERVATION: Mutex<Option<(Option<u32>, Option<u64>)>> = Mutex::new(None);
 
 /// Demote this process to spare-capacity priority: the macOS background class
 /// (lowest CPU and disk-I/O scheduling) via `taskpolicy`, lowest CPU nice on
@@ -36,21 +55,110 @@ pub(super) fn demote_self() {
         .status();
 }
 
-/// Yield to the host before the next session: sleep while the kernel reports
-/// memory pressure, in growing steps. Unreadable pressure telemetry means no
-/// backoff — the demotion above still applies, and the sweep must always
-/// finish on its own.
+/// Yield to the host before the next session. The pause decision is made once
+/// from fresh telemetry; the pause itself sleeps in [`QUANTUM`] steps and
+/// re-checks the kernel, ending early when the triggering pressure clears and
+/// at the cap regardless — the sweep must always finish on its own.
 pub(super) fn yield_to_pressure() {
-    if let Some(backoff) = backoff_for_level(host_pressure_level()) {
-        std::thread::sleep(backoff);
+    let Some((cap, entered)) = observe_and_decide() else {
+        return;
+    };
+    let deadline = Instant::now() + cap;
+    loop {
+        std::thread::sleep(QUANTUM);
+        if Instant::now() >= deadline {
+            return;
+        }
+        let level = host_pressure_level();
+        let cleared = match (entered, level) {
+            (Some(hit), Some(now)) => now < hit,
+            // Telemetry lost mid-pause: never freeze on a blank reading.
+            (Some(_), None) | (None, _) => true,
+        };
+        if cleared {
+            return;
+        }
     }
 }
 
-fn backoff_for_level(level: Option<u32>) -> Option<Duration> {
+/// Read the host once, decide the pause from the ruling's criteria against
+/// the previous observation, and record the observation for the next call.
+fn observe_and_decide() -> Option<(Duration, Option<u32>)> {
+    let level = host_pressure_level();
+    let swap_mb = host_swap_used_mb();
+    let previous = LAST_OBSERVATION
+        .lock()
+        .ok()
+        .map(|mut guard| guard.replace((level, swap_mb)))?;
+    Some((
+        backoff_cap_for(level, swap_mb, previous)?,
+        level.filter(|&hit| hit >= 2),
+    ))
+}
+
+/// The pause decision, pure for tests: the ruling pauses on memory pressure
+/// RISING or swap RAPIDLY GROWING, and always at critical. A warn level that
+/// has been sitting unchanged with stable swap is steady state — the
+/// background-class demotion carries it, and no pause is owed.
+fn backoff_cap_for(
+    level: Option<u32>,
+    swap_mb: Option<u64>,
+    previous: Option<(Option<u32>, Option<u64>)>,
+) -> Option<Duration> {
     match level {
-        Some(4) => Some(CRITICAL_BACKOFF),
-        Some(2) => Some(PRESSURE_BACKOFF),
-        _ => None,
+        Some(4) => return Some(CRITICAL_BACKOFF),
+        Some(2) => {}
+        _ => return None,
+    }
+    let Some((previous_level, previous_swap)) = previous else {
+        // First observation of the process: yield once under any pressure.
+        return Some(PRESSURE_BACKOFF);
+    };
+    let rose = matches!((previous_level, level), (Some(before), Some(2)) if before < 2);
+    let swap_rapid = matches!((previous_swap, swap_mb), (Some(before), Some(now)) if now > before && now - before >= RAPID_SWAP_GROWTH_MB);
+    if rose || swap_rapid {
+        Some(PRESSURE_BACKOFF)
+    } else {
+        None
+    }
+}
+
+/// Swap currently in use, in MB, for the ruling's rapid-growth criterion.
+fn host_swap_used_mb() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/sbin/sysctl")
+            .arg("-n")
+            .arg("vm.swapusage")
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        // "total = 8192.00M used = 6834.25M free = 1357.75M (encrypted)"
+        let used = text
+            .split_whitespace()
+            .skip_while(|field| *field != "used")
+            .nth(2)?;
+        let value: f64 = used.trim_end_matches(['M', 'G', 'B']).parse().ok()?;
+        let multiplier = if used.ends_with('G') { 1024.0 } else { 1.0 };
+        Some((value * multiplier) as u64)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+        let swap_kb = |label: &str| -> Option<u64> {
+            meminfo
+                .lines()
+                .find(|line| line.starts_with(label))?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        };
+        Some((swap_kb("SwapTotal:")? - swap_kb("SwapFree:")?) / 1024)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
     }
 }
 
@@ -96,15 +204,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pressure_levels_map_to_growing_backoffs() {
-        assert_eq!(backoff_for_level(Some(1)), None, "normal: no backoff");
-        assert_eq!(backoff_for_level(None), None, "unreadable: no backoff");
-        assert_eq!(backoff_for_level(Some(2)), Some(PRESSURE_BACKOFF));
-        assert_eq!(backoff_for_level(Some(4)), Some(CRITICAL_BACKOFF));
+    fn normal_pressure_never_pauses() {
+        assert_eq!(backoff_cap_for(Some(1), Some(100), None), None);
         assert_eq!(
-            backoff_for_level(Some(99)),
+            backoff_cap_for(Some(1), Some(100), Some((Some(4), Some(9_000)))),
+            None
+        );
+        assert_eq!(backoff_cap_for(None, None, None), None);
+    }
+
+    #[test]
+    fn critical_always_pauses_at_the_hard_cap() {
+        assert_eq!(
+            backoff_cap_for(Some(4), Some(100), Some((Some(4), Some(100)))),
+            Some(CRITICAL_BACKOFF),
+            "sustained critical is a state, not only a rise"
+        );
+        assert_eq!(backoff_cap_for(Some(4), None, None), Some(CRITICAL_BACKOFF));
+    }
+
+    #[test]
+    fn first_observation_under_warn_yields_once() {
+        assert_eq!(
+            backoff_cap_for(Some(2), Some(6_800), None),
+            Some(PRESSURE_BACKOFF)
+        );
+    }
+
+    #[test]
+    fn rising_pressure_pauses_but_steady_warn_does_not() {
+        let rose = backoff_cap_for(Some(2), Some(6_800), Some((Some(1), Some(6_800))));
+        assert_eq!(rose, Some(PRESSURE_BACKOFF), "normal→warn is an event");
+
+        let steady = backoff_cap_for(Some(2), Some(6_800), Some((Some(2), Some(6_800))));
+        assert_eq!(
+            steady, None,
+            "warn sitting unchanged for hours is steady state: the demotion carries it"
+        );
+    }
+
+    #[test]
+    fn rapidly_growing_swap_pauses_even_at_a_steady_level() {
+        let grew = backoff_cap_for(Some(2), Some(7_400), Some((Some(2), Some(6_800))));
+        assert_eq!(grew, Some(PRESSURE_BACKOFF), "+600 MB between yields");
+
+        let slow = backoff_cap_for(Some(2), Some(6_900), Some((Some(2), Some(6_800))));
+        assert_eq!(slow, None, "+100 MB between yields is not rapid growth");
+    }
+
+    #[test]
+    fn unreadable_swap_telemetry_never_blocks_the_pressure_decision() {
+        assert_eq!(
+            backoff_cap_for(Some(2), None, Some((Some(1), None))),
+            Some(PRESSURE_BACKOFF),
+            "a level rise decides even without swap telemetry"
+        );
+        assert_eq!(
+            backoff_cap_for(Some(2), None, Some((Some(2), None))),
             None,
-            "unknown levels never freeze the sweep"
+            "steady warn without swap telemetry proceeds"
         );
     }
 
@@ -117,5 +275,11 @@ mod tests {
             host_pressure_level().is_some(),
             "pressure telemetry unreadable"
         );
+    }
+
+    #[test]
+    fn host_swap_probe_reads_a_real_value_on_this_host() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(host_swap_used_mb().is_some(), "swap telemetry unreadable");
     }
 }

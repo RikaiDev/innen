@@ -107,7 +107,7 @@ fn message_sql(path: &Path, id: &str, paging: &str) -> Result<String, ReadError>
         // (message_id, ordinal); a message without parts falls back to inline
         // text so stores whose parts were never written stay readable.
         Ok(format!(
-            "SELECT json_object('id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',CASE WHEN m.type='user' THEN json(json_array(json_object('type','text','text',json_extract(m.data,'$.text')))) ELSE COALESCE(NULLIF((SELECT json(json_group_array(json(p.data) ORDER BY p.ordinal)) FROM session_part p WHERE p.message_id=m.id),'[]'),json(json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary')))))) END) FROM session_message m WHERE m.session_id='{id}' ORDER BY m.seq{paging}"
+            "SELECT json_object({SPINE_BODY}) FROM session_message m WHERE m.session_id='{id}' ORDER BY m.seq{paging}"
         ))
     } else if session_generation(path, id)? == Generation::PartsOnly {
         // Assistant-only fallback for stores that persist parts without the
@@ -120,7 +120,7 @@ fn message_sql(path: &Path, id: &str, paging: &str) -> Result<String, ReadError>
         // Generation 1: messages in `message` with parts in the sibling
         // `part` table and the role inside `message.data`.
         Ok(format!(
-            "SELECT json_object('id',m.id,'message',json(m.data),'parts',json((SELECT json_group_array(json(p.data)) FROM (SELECT data FROM part WHERE message_id=m.id ORDER BY time_created,id) p))) FROM message m WHERE m.session_id='{id}' ORDER BY m.time_created,m.id{paging}"
+            "SELECT json_object({V1_BODY}) FROM message m WHERE m.session_id='{id}' ORDER BY m.time_created,m.id{paging}"
         ))
     }
 }
@@ -135,28 +135,38 @@ pub fn load_database(located: &Located, id: &str, offset: usize) -> Result<Vec<V
 /// O(n²) in its message count (a 438 MB session took the better part of an
 /// hour per archive). Each returned envelope carries `rowid` — the caller
 /// feeds the maximum back as the next cursor. Rowid order is insertion order,
-/// which is the chronology these tables encode.
+/// which is the chronology these tables encode. The generation dispatch is
+/// the same per-session [`session_generation`] the paged path uses: the
+/// streaming copy once dispatched on table presence alone, and the v1
+/// sessions living beside v2 tables in a migrated store read as empty —
+/// 321 archives were refused by the coverage gate on 2026-12-06.
 pub fn load_database_after(
     located: &Located,
     id: &str,
     after_rowid: i64,
 ) -> Result<Vec<Value>, ReadError> {
     let path = database_path(&located.path);
-    let sql = if has_table(&path, "session_message")? {
-        format!(
-            "SELECT json_object('rowid',m.rowid,'id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',CASE WHEN m.type='user' THEN json(json_array(json_object('type','text','text',json_extract(m.data,'$.text')))) ELSE COALESCE(NULLIF((SELECT json(json_group_array(json(p.data) ORDER BY p.ordinal)) FROM session_part p WHERE p.message_id=m.id),'[]'),json(json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary')))))) END) FROM session_message m WHERE m.session_id='{id}' AND m.rowid > {after_rowid} ORDER BY m.rowid LIMIT 200"
-        )
-    } else if has_table(&path, "session_part")? {
-        format!(
+    let sql = match session_generation(&path, id)? {
+        Generation::Spine => format!(
+            "SELECT json_object('rowid',m.rowid,{SPINE_BODY}) FROM session_message m WHERE m.session_id='{id}' AND m.rowid > {after_rowid} ORDER BY m.rowid LIMIT 200"
+        ),
+        Generation::PartsOnly => format!(
             "SELECT json_object('rowid',p.rowid,'id',p.message_id,'message',json_object('role','assistant'),'parts',json(p.data)) FROM session_part p WHERE p.session_id='{id}' AND p.rowid > {after_rowid} ORDER BY p.rowid LIMIT 200"
-        )
-    } else {
-        format!(
-            "SELECT json_object('rowid',m.rowid,'id',m.id,'message',json(m.data),'parts',json((SELECT json_group_array(json(p.data)) FROM (SELECT data FROM part WHERE message_id=m.id ORDER BY time_created,id) p))) FROM message m WHERE m.session_id='{id}' AND m.rowid > {after_rowid} ORDER BY m.rowid LIMIT 200"
-        )
+        ),
+        Generation::V1 => format!(
+            "SELECT json_object('rowid',m.rowid,{V1_BODY}) FROM message m WHERE m.session_id='{id}' AND m.rowid > {after_rowid} ORDER BY m.rowid LIMIT 200"
+        ),
+        Generation::Empty => return Ok(Vec::new()),
     };
     sqlite(&path, &sql)
 }
+
+/// The v2 spine envelope, shared by the paged and streaming reads so the two
+/// paths cannot drift apart again — the drift was the v1-invisible bug.
+const SPINE_BODY: &str = "'id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',CASE WHEN m.type='user' THEN json(json_array(json_object('type','text','text',json_extract(m.data,'$.text')))) ELSE COALESCE(NULLIF((SELECT json(json_group_array(json(p.data) ORDER BY p.ordinal)) FROM session_part p WHERE p.message_id=m.id),'[]'),json(json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary')))))) END";
+
+/// The v1 envelope (role inside `message.data`), shared by both read paths.
+const V1_BODY: &str = "'id',m.id,'message',json(m.data),'parts',json((SELECT json_group_array(json(p.data)) FROM (SELECT data FROM part WHERE message_id=m.id ORDER BY time_created,id) p))";
 
 pub(crate) fn database_path(path: &Path) -> PathBuf {
     if path.is_dir() {
@@ -489,6 +499,61 @@ mod opencode_schema_tests {
             "the v1 floor counts the legacy user message"
         );
         assert_eq!(fs::read(&db).unwrap(), before, "reads must not mutate");
+    }
+
+    #[test]
+    fn streaming_reads_follow_the_per_session_generation_too() {
+        // The compaction stream once dispatched on table presence alone: a
+        // v1 session living beside v2 tables in a migrated store read as
+        // empty, and its archive was refused by the coverage gate (321
+        // sessions on the 2026-12-06 measurement store). The stream must use
+        // the same per-session dispatch the paged path uses.
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("opencode.db");
+        create(
+            &db,
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+              CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);\
+              CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,time_created INTEGER,data TEXT);\
+              CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);\
+              CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);\
+              CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);\
+              INSERT INTO session_v2 VALUES('ses_live',NULL,'/tmp/p',10,20);\
+              INSERT INTO session_message VALUES('m1','ses_live','user',1,100,100,'{\"time\":{\"created\":100},\"text\":\"spine question\"}');\
+              INSERT INTO session VALUES('ses_legacy',NULL,'/tmp/p',1,2);\
+              INSERT INTO message VALUES('mo1','ses_legacy',1,'{\"role\":\"user\"}');\
+              INSERT INTO part VALUES('p1','mo1',1,'{\"type\":\"text\",\"text\":\"legacy question\"}');",
+        );
+        let located = Located {
+            source: crate::conversation::sources::Source::Opencode,
+            path: db,
+        };
+
+        let legacy = load_database_after(&located, "ses_legacy", 0).unwrap();
+        assert_eq!(legacy.len(), 1, "the v1 session streams its message");
+        assert_eq!(legacy[0]["message"]["role"], "user");
+        assert_eq!(
+            legacy[0]["parts"][0]["text"], "legacy question",
+            "the v1 user text survives the streaming envelope"
+        );
+
+        let live = load_database_after(&located, "ses_live", 0).unwrap();
+        assert_eq!(live[0]["message"]["role"], "user");
+        assert_eq!(live[0]["parts"][0]["text"], "spine question");
+
+        let last_rowid = legacy[0]["rowid"].as_i64().unwrap();
+        assert!(
+            load_database_after(&located, "ses_legacy", last_rowid)
+                .unwrap()
+                .is_empty(),
+            "the rowid cursor terminates the stream"
+        );
+        assert!(
+            load_database_after(&located, "ses_absent", 0)
+                .unwrap()
+                .is_empty(),
+            "an empty session streams nothing instead of erroring"
+        );
     }
 
     #[test]

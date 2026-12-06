@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.26.6] - 2026-12-07
+
+### Changed
+
+- The **idle gate pauses on the ruling's own criteria** (pressure RISING,
+  swap RAPIDLY GROWING, or critical) and re-checks the kernel every 2 s,
+  ending the moment the pressure clears; each pause stays bounded so the
+  sweep always finishes on its own. A warn level that has been sitting
+  unchanged for hours is steady state — the background-class demotion
+  carries it — where the old gate slept 30 s before every session and spent
+  a 2,000-session run's whole wall clock asleep (measured: 17 h of pure
+  sleep; the quantized gate finished the same run in 37 min). Ruled by the
+  owner 2026-12-06. (#1)
+- The **streaming compaction read dispatches per session**, sharing the
+  projection bodies with the paged read so the two paths cannot drift apart
+  again: the streaming copy dispatched on table presence alone, so the v1
+  sessions living beside v2 tables in a migrated store read as empty and
+  321 archives were refused by the coverage gate (2026-12-06 measurement
+  store). Regression test covers the mixed-schema store on both paths. (#1)
+
 ## [0.26.5] - 2026-12-06
 
 ### Changed
