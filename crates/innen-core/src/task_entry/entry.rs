@@ -209,16 +209,16 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     let weights_identity: Vec<f64>;
     match (&persistent, &legacy) {
         (Some(pg), _) => {
-            let (df_terms, df) = literal_candidate_scores_scan(
-                root,
-                &terms,
-                &identity_terms,
-                &entity_terms,
-                &q_lower,
+            let query = super::admission::LiteralQuery {
+                terms: &terms,
+                identity_terms: &identity_terms,
+                entity_terms: &entity_terms,
+                q_lower: &q_lower,
                 allow_partial_identity,
-                &mut candidate_scores,
-            )
-            .map_err(|e| e.to_string())?;
+            };
+            let (df_terms, df) =
+                literal_candidate_scores_scan(root, &nodes_src, &query, &mut candidate_scores)
+                    .map_err(|e| e.to_string())?;
             let n = pg.meta.node_count;
             let weights_for = |list: &[String]| -> Vec<f64> {
                 let frequencies: Vec<usize> = list

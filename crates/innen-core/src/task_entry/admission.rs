@@ -6,7 +6,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::node_identity::{node_anchor_text, node_identity_text, node_searchable_text, node_text};
+use super::node_identity::{
+    node_anchor_text, node_identity_text, node_searchable_text, node_text, NodeSource,
+};
 
 pub(super) fn has_entity_anchor(node: &Value, entity_terms: &[&str]) -> bool {
     if entity_terms.is_empty() {
@@ -104,15 +106,27 @@ fn identity_coverage_score(node: &Value, terms: &[&str], entity_terms: &[&str]) 
 /// generic identity term is noise, while a conjunctive match for the
 /// complete request is a useful topic candidate. Scores are merged into the
 /// seeds already admitted from FTS.
+/// The parsed request the literal scan matches against. Bundled so the scan
+/// keeps a short signature.
+pub(super) struct LiteralQuery<'a> {
+    pub terms: &'a [String],
+    pub identity_terms: &'a [&'a str],
+    pub entity_terms: &'a [&'a str],
+    pub q_lower: &'a str,
+    pub allow_partial_identity: bool,
+}
+
 pub(super) fn literal_candidate_scores_scan(
     root: &Path,
-    terms: &[String],
-    identity_terms: &[&str],
-    entity_terms: &[&str],
-    q_lower: &str,
-    allow_partial_identity: bool,
+    nodes: &NodeSource,
+    query: &LiteralQuery<'_>,
     candidate_scores: &mut BTreeMap<String, (f64, String)>,
 ) -> std::io::Result<(Vec<String>, Vec<usize>)> {
+    let terms = query.terms;
+    let identity_terms = query.identity_terms;
+    let entity_terms = query.entity_terms;
+    let q_lower = query.q_lower;
+    let allow_partial_identity = query.allow_partial_identity;
     if q_lower.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -206,13 +220,17 @@ pub(super) fn literal_candidate_scores_scan(
         // unrelated asset for a multi-part request. Keep partial matches
         // only for explicit asset-edit queries, where browsing variants
         // is intentional.
+        // The all-terms gate reads the node's FULL searchable text (body
+        // included) — the payload mass the sidecar deliberately does not
+        // carry. Only literal-matched nodes reach here, so the point read
+        // is bounded by the query's own matches.
         if literal_matched
             && !exact_id_match
             && !(allow_partial_identity
                 || identity_terms.len() <= 1
-                || identity_terms
-                    .iter()
-                    .all(|term| line.searchable.contains(term)))
+                || nodes
+                    .get(&line.id)
+                    .is_some_and(|node| has_all_search_terms(&node, identity_terms)))
         {
             literal_matched = false;
         }

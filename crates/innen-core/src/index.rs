@@ -487,21 +487,10 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
                 .iter()
                 .flat_map(|key| field_parts(node, key))
                 .collect();
-            let searchable_parts: Vec<&str> = [
-                "label",
-                "name",
-                "body",
-                "intent",
-                "path",
-                "document_id",
-                "revision_id",
-                "summary",
-                "aliases",
-                "alias",
-            ]
-            .iter()
-            .flat_map(|key| field_parts(node, key))
-            .collect();
+            // The searchable text (body included) is deliberately NOT a
+            // column: it is the payload mass, and the scan only needs it for
+            // the few nodes a query already matched — those point-read redb.
+            // Carrying it here made every query stream the whole body mass.
 
             // The id keeps its ORIGINAL case and bypasses the streaming
             // lowercase: it is the redb lookup key the scan's candidates
@@ -527,8 +516,6 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
             write_column(&mut out, identity_parts, " ")?;
             field_sep(&mut out)?;
             write_column(&mut out, anchor_parts, " ")?;
-            field_sep(&mut out)?;
-            write_column(&mut out, searchable_parts, " ")?;
             writeln!(out)?;
         }
         out.flush()?;
@@ -746,7 +733,6 @@ pub struct IdentityLine {
     pub revision_id: String,
     pub identity: String,
     pub anchor: String,
-    pub searchable: String,
 }
 
 fn parse_identity_line(line: &str) -> Option<IdentityLine> {
@@ -769,7 +755,6 @@ fn parse_identity_line(line: &str) -> Option<IdentityLine> {
     let revision_id = next(&mut fields)?;
     let identity = next(&mut fields)?;
     let anchor = next(&mut fields)?;
-    let searchable = next(&mut fields)?;
     Some(IdentityLine {
         id,
         label,
@@ -781,7 +766,6 @@ fn parse_identity_line(line: &str) -> Option<IdentityLine> {
         revision_id,
         identity,
         anchor,
-        searchable,
     })
 }
 
