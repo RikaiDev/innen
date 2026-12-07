@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 
 use crate::graph::{EdgeType, StoredEdge};
 
-use super::compress::{fold_documents, near_duplicate, term_weights};
-use super::node_identity::node_text;
+use super::compress::{fold_documents, near_duplicate};
+use super::node_identity::{node_text, NodeSource};
 
 /// Check if a filename is an editable vector/code baseline.
 fn is_editable_format(label: &str, path: &str) -> bool {
@@ -35,7 +35,7 @@ pub(super) type TraversalOutput = (
 /// editable baseline, explicit project ownership, and informing decisions.
 pub(super) fn traverse_candidates(
     ranked_candidates: &[(String, f64, String)],
-    nodes: &HashMap<String, Value>,
+    nodes: &NodeSource,
     edges: &[StoredEdge],
 ) -> TraversalOutput {
     let mut linked_projects: BTreeSet<String> = BTreeSet::new();
@@ -44,7 +44,7 @@ pub(super) fn traverse_candidates(
     let mut approved_candidates: Vec<(String, String, String)> = Vec::new(); // (id, label, status)
 
     for (id, _, _) in ranked_candidates {
-        let node = &nodes[id];
+        let node = &nodes.get(id).expect("ranked id missing from its own graph");
         let raw_status = node_text(node, "status");
         let label = node_text(node, "label");
         let path = node_text(node, "path");
@@ -85,7 +85,7 @@ pub(super) fn traverse_candidates(
             }
             if edge.from == *id && edge.edge == EdgeType::BelongsTo {
                 if let Some(to_node) = nodes.get(&edge.to) {
-                    if node_text(to_node, "type").eq_ignore_ascii_case("project") {
+                    if node_text(&to_node, "type").eq_ignore_ascii_case("project") {
                         linked_projects.insert(edge.to.clone());
                     }
                 }
@@ -99,11 +99,11 @@ pub(super) fn traverse_candidates(
                     &edge.from
                 };
                 if let Some(dec_node) = nodes.get(other_id) {
-                    if node_text(dec_node, "type").eq_ignore_ascii_case("decision") {
+                    if node_text(&dec_node, "type").eq_ignore_ascii_case("decision") {
                         connected_decisions.push(json!({
                             "id": other_id,
-                            "label": node_text(dec_node, "label"),
-                            "status": node_text(dec_node, "status"),
+                            "label": node_text(&dec_node, "label"),
+                            "status": node_text(&dec_node, "status"),
                         }));
                     }
                 }
@@ -128,7 +128,7 @@ pub(super) const NEIGHBORHOOD_LIMIT: usize = 12;
 /// the full count.
 pub(super) fn project_neighbors(
     linked_projects: &BTreeSet<String>,
-    nodes: &HashMap<String, Value>,
+    nodes: &NodeSource,
     edges: &[StoredEdge],
     seeds: &BTreeSet<&str>,
 ) -> (Vec<Value>, usize) {
@@ -144,13 +144,13 @@ pub(super) fn project_neighbors(
         let Some(node) = nodes.get(&edge.from) else {
             continue;
         };
-        if is_constraint(node) {
+        if is_constraint(&node) {
             continue;
         }
-        let label = node_text(node, "label").to_string();
+        let label = node_text(&node, "label").to_string();
         rows.push((
             label.clone(),
-            json!({"id": edge.from, "kind": super::node_identity::node_kind(node), "label": label, "project": edge.to}),
+            json!({"id": edge.from, "kind": super::node_identity::node_kind(&node), "label": label, "project": edge.to}),
         ));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -195,9 +195,10 @@ pub(super) struct Focus {
 /// project's other files, so siblings are listed only for a project candidate.
 pub(super) fn best_scored_focus(
     ranked: &[(String, f64, String)],
-    nodes: &HashMap<String, Value>,
+    nodes: &NodeSource,
     edges: &[StoredEdge],
     terms: &[String],
+    weights: &[f64],
 ) -> Focus {
     let best = ranked.first().map_or(0.0, |c| c.1);
     let top: Vec<(String, f64, String)> = ranked
@@ -209,7 +210,7 @@ pub(super) fn best_scored_focus(
     let names_a_project = top.iter().any(|c| {
         nodes
             .get(&c.0)
-            .is_some_and(|n| node_text(n, "type").eq_ignore_ascii_case("project"))
+            .is_some_and(|n| node_text(&n, "type").eq_ignore_ascii_case("project"))
     });
     let scope = if names_a_project {
         projects.clone()
@@ -218,7 +219,8 @@ pub(super) fn best_scored_focus(
     };
     let seeds: BTreeSet<&str> = ranked.iter().map(|c| c.0.as_str()).collect();
     let (neighborhood, neighborhood_total) = project_neighbors(&scope, nodes, edges, &seeds);
-    let (constraints, constraints_total) = project_constraints(&projects, nodes, edges, terms);
+    let (constraints, constraints_total) =
+        project_constraints(&projects, nodes, edges, terms, weights);
     Focus {
         projects,
         neighborhood,
@@ -241,24 +243,24 @@ fn is_constraint(node: &Value) -> bool {
 /// as verified.
 pub(super) fn project_constraints(
     projects: &BTreeSet<String>,
-    nodes: &HashMap<String, Value>,
+    nodes: &NodeSource,
     edges: &[StoredEdge],
     terms: &[String],
+    weights: &[f64],
 ) -> (Vec<Value>, usize) {
     let lowered: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
-    let weights = term_weights(nodes, terms);
     let mut rows: Vec<(f64, String, Value)> = Vec::new();
     for edge in edges {
         if edge.retracted || edge.edge != EdgeType::BelongsTo || !projects.contains(&edge.to) {
             continue;
         }
-        let Some(node) = nodes.get(&edge.from).filter(|n| is_constraint(n)) else {
+        let Some(node) = nodes.get(&edge.from).filter(is_constraint) else {
             continue;
         };
         // Under a limit, relevance decides what survives: rank by how many
         // query terms the words contain, then by id for a stable order.
         let hay =
-            format!("{} {}", node_text(node, "body"), node_text(node, "label")).to_lowercase();
+            format!("{} {}", node_text(&node, "body"), node_text(&node, "label")).to_lowercase();
         let hits: f64 = (0..lowered.len())
             .filter(|i| hay.contains(lowered[*i].as_str()))
             .map(|i| weights[i])
@@ -268,8 +270,8 @@ pub(super) fn project_constraints(
             edge.from.clone(),
             json!({
                 "id": edge.from,
-                "text": node_text(node, "body"),
-                "source": node_text(node, "provenance"),
+                "text": node_text(&node, "body"),
+                "source": node_text(&node, "provenance"),
             }),
         ));
     }

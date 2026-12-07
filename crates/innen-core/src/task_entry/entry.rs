@@ -15,14 +15,20 @@ use crate::graph::materialize;
 use crate::index::{ensure_tokenizer, schema};
 use crate::journal::observed_utc_now;
 
-use super::admission::{has_all_search_terms, has_entity_anchor, literal_candidate_scores};
+use super::admission::{
+    has_all_search_terms, has_entity_anchor, literal_candidate_scores_map,
+    literal_candidate_scores_scan,
+};
 use super::budget::fit_to_budget;
 use super::compress::{
     clip_label, constraint_ids, drop_accounted_terms, fold_ranked, prune_candidates,
+    term_weights_map, weights_from_df,
 };
 use super::expansion::evidence_argv;
-use super::fallback::{per_term_candidates, FALLBACK_CANDIDATE_LIMIT};
-use super::node_identity::{node_kind, node_searchable_text, node_text};
+use super::fallback::{
+    per_term_candidates_map, per_term_candidates_scan, FALLBACK_CANDIDATE_LIMIT,
+};
+use super::node_identity::{node_kind, node_searchable_text, node_text, NodeSource};
 use super::query_terms::{
     extract_constraint_cues, extract_operation_cue, extract_query_terms, has_asset_edit_intent,
     sanitize_for_tantivy,
@@ -40,16 +46,16 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
 
     let as_of = options.as_of.clone().unwrap_or_else(observed_utc_now);
 
-    // 2. The query graph. The persistent derived index (`index.redb` + `fts/`,
-    //    built by `innen index rebuild`) serves the default path: replaying
-    //    the journal and rebuilding an in-RAM tantivy index cost every query
-    //    multi-second latency (145 s measured on the innen-wiki knowledge
-    //    base) for state that rarely changes between builds. Nodes are never
-    //    validity-filtered (so the stored snapshot matches any as_of), and
-    //    the stored edge rows filter per query with the same rule replay
-    //    applies. Missing or corrupt derived files fall back to the replay
-    //    path — the journal remains the source of truth, and `innen index
-    //    rebuild` restores the derived bytes.
+    // 2. The query graph. The persistent derived index (`index.redb` +
+    //    `fts/` + sidecars, built by `innen index rebuild`) serves the
+    //    default path: replaying the journal and rebuilding an in-RAM
+    //    tantivy index cost every query multi-second latency (145 s measured
+    //    on the innen-wiki knowledge base) for state that rarely changes
+    //    between builds. Nodes are never validity-filtered (so the stored
+    //    snapshot matches any as_of), and the stored edge rows filter per
+    //    query with the same rule replay applies. Missing or corrupt derived
+    //    files fall back to the replay path — the journal remains the source
+    //    of truth, and `innen index rebuild` restores the derived bytes.
     let persistent = crate::index::query_graph_cached(root);
     let legacy: Option<crate::graph::Materialized> = if persistent.is_some() {
         None
@@ -61,27 +67,23 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
             .map_err(|e| e.to_string())?;
         Some(materialize(&events, Some(&as_of), options.include_expired))
     };
-    // The per-query edge filter for the persistent path: one owned Vec,
-    // filtered by the same validity rule the replay path applies.
-    let persistent_edges: Vec<crate::graph::StoredEdge> = persistent
-        .as_ref()
-        .map(|pg| {
-            crate::graph::filter_edges(
-                pg.graph.edges.clone(),
-                Some(&as_of),
-                options.include_expired,
-            )
-        })
-        .unwrap_or_default();
-
-    let materialized: &crate::graph::Materialized = match (&persistent, &legacy) {
-        (Some(pg), _) => &pg.graph,
-        (None, Some(graph)) => graph,
+    // Node payloads by id: the replay path reads its materialized map; the
+    // persistent path point-reads redb through a memoized view.
+    let nodes_src = match (&persistent, &legacy) {
+        (Some(pg), _) => NodeSource::Lazy(&pg.nodes),
+        (None, Some(graph)) => NodeSource::Full(&graph.nodes),
         (None, None) => unreachable!("one of the two query paths always supplies the graph"),
     };
-    let edges: &Vec<crate::graph::StoredEdge> = match (&persistent, &legacy) {
-        (Some(_), _) => &persistent_edges,
-        (None, Some(_)) => &materialized.edges,
+    // Edges, filtered per query by the same validity rule the replay path
+    // applies: the persistent path parses the sidecar (milliseconds); the
+    // replay path's materialize already filtered its rows.
+    let edges: Vec<crate::graph::StoredEdge> = match (&persistent, &legacy) {
+        (Some(_), _) => crate::graph::filter_edges(
+            crate::index::load_edges(root).map_err(|e| e.to_string())?,
+            Some(&as_of),
+            options.include_expired,
+        ),
+        (None, Some(graph)) => graph.edges.clone(),
         (None, None) => unreachable!("one of the two query paths always supplies the graph"),
     };
 
@@ -90,17 +92,17 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     let index_schema = schema();
     let body_field = index_schema.get_field("body").expect("schema defines body");
     let id_field = index_schema.get_field("id").expect("schema defines id");
-    let index: Index = match &persistent {
-        Some(pg) => pg.fts.clone(),
-        None => {
+    let index: Index = match (&persistent, &legacy) {
+        (Some(pg), _) => pg.fts.clone(),
+        (None, Some(graph)) => {
             let ram = Index::create_in_ram(index_schema);
             ensure_tokenizer(&ram);
             {
                 let mut writer = ram.writer(15_000_000).map_err(|e| e.to_string())?;
-                let mut ids: Vec<&String> = materialized.nodes.keys().collect();
+                let mut ids: Vec<&String> = graph.nodes.keys().collect();
                 ids.sort();
                 for id in ids {
-                    let node = &materialized.nodes[id];
+                    let node = &graph.nodes[id];
                     let text = node_searchable_text(node);
                     writer
                         .add_document(doc!(
@@ -113,6 +115,7 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
             }
             ram
         }
+        (None, None) => unreachable!("one of the two query paths always supplies the graph"),
     };
 
     let reader = index.reader().map_err(|e| e.to_string())?;
@@ -179,28 +182,84 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     let mut candidate_scores: BTreeMap<String, (f64, String)> = BTreeMap::new(); // id -> (score, why)
 
     for (id, fts_score) in &fts_scores {
-        let Some(node) = materialized.nodes.get(id) else {
+        let Some(node) = nodes_src.get(id) else {
             continue;
         };
         let admitted = if entity_terms.is_empty() {
-            has_all_search_terms(node, &identity_terms)
+            has_all_search_terms(&node, &identity_terms)
         } else {
-            has_entity_anchor(node, &entity_terms) || has_all_search_terms(node, &identity_terms)
+            has_entity_anchor(&node, &entity_terms) || has_all_search_terms(&node, &identity_terms)
         };
         if admitted {
             candidate_scores.insert(id.clone(), (*fts_score, "fts_identity_match".to_string()));
         }
     }
 
-    literal_candidate_scores(
-        &materialized.nodes,
-        &terms,
-        &identity_terms,
-        &entity_terms,
-        &q_lower,
-        allow_partial_identity,
-        &mut candidate_scores,
-    );
+    // The literal seed scan, per path: the persistent path streams the
+    // identity sidecar (accumulating document frequencies for this query's
+    // weighting consumers in the same pass); the replay path walks its
+    // materialized map. Both produce the same candidates and scores — the
+    // equivalence tests hold them together.
+    // The literal seed scan, per path: the persistent path streams the
+    // identity sidecar (returning the document frequencies its pass
+    // accumulated for this query's weighting consumers); the replay path
+    // walks its materialized map. Both produce the same candidates and
+    // scores — the equivalence tests hold them together.
+    let weights_terms: Vec<f64>;
+    let weights_identity: Vec<f64>;
+    match (&persistent, &legacy) {
+        (Some(pg), _) => {
+            let (df_terms, df) = literal_candidate_scores_scan(
+                root,
+                &terms,
+                &identity_terms,
+                &entity_terms,
+                &q_lower,
+                allow_partial_identity,
+                &mut candidate_scores,
+            )
+            .map_err(|e| e.to_string())?;
+            let n = pg.meta.node_count;
+            let weights_for = |list: &[String]| -> Vec<f64> {
+                let frequencies: Vec<usize> = list
+                    .iter()
+                    .map(|term| {
+                        let lowered = term.to_lowercase();
+                        df_terms
+                            .iter()
+                            .position(|candidate| *candidate == lowered)
+                            .and_then(|index| df.get(index).copied())
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                weights_from_df(&frequencies, n)
+            };
+            let identity_owned: Vec<String> =
+                identity_terms.iter().map(|s| s.to_string()).collect();
+            weights_terms = weights_for(&terms);
+            weights_identity = weights_for(&identity_owned);
+        }
+        (None, Some(graph)) => {
+            literal_candidate_scores_map(
+                &graph.nodes,
+                &terms,
+                &identity_terms,
+                &entity_terms,
+                &q_lower,
+                allow_partial_identity,
+                &mut candidate_scores,
+            );
+            weights_terms = term_weights_map(&graph.nodes, &terms);
+            weights_identity = term_weights_map(
+                &graph.nodes,
+                &identity_terms
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        (None, None) => unreachable!("one of the two query paths always supplies the graph"),
+    };
 
     // 5. Rank candidate seeds (preserving BM25 / literal relevance)
     let mut ranked_candidates: Vec<(String, f64, String)> = candidate_scores
@@ -214,13 +273,17 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     let mut unmatched_terms: Vec<String> = Vec::new();
     let mut fallback_truncated = false;
     if ranked_candidates.is_empty() && identity_terms.len() >= 2 {
-        let found = per_term_candidates(&materialized.nodes, &identity_terms);
+        let found = match (&persistent, &legacy) {
+            (Some(_), _) => per_term_candidates_scan(root, &identity_terms, &weights_identity)
+                .map_err(|e| e.to_string())?,
+            (None, Some(graph)) => per_term_candidates_map(&graph.nodes, &identity_terms),
+            (None, None) => unreachable!("one of the two query paths always supplies the graph"),
+        };
         ranked_candidates = found.candidates;
         unmatched_terms = found.unmatched;
         fallback_truncated = found.truncated;
     }
-    let (ranked_candidates, shown_label, folded_ids) =
-        fold_ranked(ranked_candidates, &materialized.nodes);
+    let (ranked_candidates, shown_label, folded_ids) = fold_ranked(ranked_candidates, &nodes_src);
     let partial = !unmatched_terms.is_empty()
         || ranked_candidates
             .iter()
@@ -228,9 +291,15 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
 
     // 6. Bounded, typed relationship traversal from candidates
     let (linked_projects, connected_decisions, candidate_status_map, approved_candidates) =
-        traverse_candidates(&ranked_candidates, &materialized.nodes, edges);
+        traverse_candidates(&ranked_candidates, &nodes_src, &edges);
 
-    let focus = best_scored_focus(&ranked_candidates, &materialized.nodes, edges, &terms);
+    let focus = best_scored_focus(
+        &ranked_candidates,
+        &nodes_src,
+        &edges,
+        &terms,
+        &weights_terms,
+    );
     drop_accounted_terms(&mut unmatched_terms, &focus.constraints);
     // Per-term matches are weak evidence of ownership; claim only the
     // projects of the best-covered candidates.
@@ -361,9 +430,9 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     // stands and the agent decides.
     if let Some(pg) = &persistent {
         let current_len = journal_file.metadata().map(|m| m.len()).unwrap_or(0);
-        if current_len > pg.journal_len_at_build {
+        if current_len > pg.meta.journal_len {
             out["index_stale"] = json!({
-                "journal_bytes_ahead": current_len - pg.journal_len_at_build,
+                "journal_bytes_ahead": current_len - pg.meta.journal_len,
                 "hint": "run `innen index rebuild` to refresh the derived index",
             });
         }
@@ -378,7 +447,9 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         let items: Vec<Value> = selected
             .into_iter()
             .map(|(id, score, why)| {
-                let node = &materialized.nodes[&id];
+                let node = &nodes_src
+                    .get(&id)
+                    .expect("selected id missing from its own graph");
                 let label = shown_label
                     .get(&id)
                     .map(String::as_str)
@@ -429,7 +500,9 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         let rows: Vec<Value> = selected
             .into_iter()
             .map(|(id, score, why)| {
-                let node = &materialized.nodes[&id];
+                let node = &nodes_src
+                    .get(&id)
+                    .expect("selected id missing from its own graph");
                 let label = shown_label
                     .get(&id)
                     .map(String::as_str)

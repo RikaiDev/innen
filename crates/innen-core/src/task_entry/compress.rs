@@ -5,28 +5,11 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::node_identity::{node_identity_text, node_kind, node_text};
+use super::node_identity::{node_identity_text, node_kind, node_text, NodeSource};
 
 /// Self-information of each term over the identity text of every node:
 /// `ln((N+1)/(df+1)) + 1`. A rare term outweighs a common one, and a term no
 /// node holds still counts.
-pub(super) fn term_weights(nodes: &HashMap<String, Value>, terms: &[String]) -> Vec<f64> {
-    let lowered: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
-    let mut df = vec![0usize; lowered.len()];
-    for node in nodes.values() {
-        let hay = node_identity_text(node).to_lowercase();
-        for (i, t) in lowered.iter().enumerate() {
-            if hay.contains(t.as_str()) {
-                df[i] += 1;
-            }
-        }
-    }
-    let n = nodes.len() as f64;
-    df.iter()
-        .map(|d| ((n + 1.0) / (*d as f64 + 1.0)).ln() + 1.0)
-        .collect()
-}
-
 /// `name.pdf` -> (`name`, Some(`pdf`)); a label without a short alphanumeric
 /// extension is its own stem.
 fn split_ext(label: &str) -> (&str, Option<&str>) {
@@ -122,14 +105,21 @@ pub(super) type FoldedRanking = (
     std::collections::BTreeMap<String, Vec<String>>,
 );
 
-pub(super) fn fold_ranked(
-    ranked: Vec<(String, f64, String)>,
-    nodes: &HashMap<String, Value>,
-) -> FoldedRanking {
+/// The IDF-style weights `term_weights` produced, from precomputed document
+/// frequencies: a pure function of (df, n) so one sidecar pass can serve
+/// every weighting consumer of a query.
+pub(super) fn weights_from_df(df: &[usize], n: u64) -> Vec<f64> {
+    let n = n as f64;
+    df.iter()
+        .map(|d| ((n + 1.0) / (*d as f64 + 1.0)).ln() + 1.0)
+        .collect()
+}
+
+pub(super) fn fold_ranked(ranked: Vec<(String, f64, String)>, nodes: &NodeSource) -> FoldedRanking {
     let items: Vec<(String, String, String)> = ranked
         .iter()
         .map(|(id, _, _)| {
-            let node = &nodes[id];
+            let node = &nodes.get(id).expect("ranked id missing from its own graph");
             (
                 id.clone(),
                 node_kind(node),
@@ -210,6 +200,26 @@ pub(super) fn drop_accounted_terms(unmatched: &mut Vec<String>, constraints: &[V
     });
 }
 
+/// Self-information of each term over the identity text of every node:
+/// `ln((N+1)/(df+1)) + 1`. A rare term outweighs a common one, and a term no
+/// node holds still counts.
+pub(super) fn term_weights_map(nodes: &HashMap<String, Value>, terms: &[String]) -> Vec<f64> {
+    let lowered: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+    let mut df = vec![0usize; lowered.len()];
+    for node in nodes.values() {
+        let hay = node_identity_text(node).to_lowercase();
+        for (i, t) in lowered.iter().enumerate() {
+            if hay.contains(t.as_str()) {
+                df[i] += 1;
+            }
+        }
+    }
+    let n = nodes.len() as f64;
+    df.iter()
+        .map(|d| ((n + 1.0) / (*d as f64 + 1.0)).ln() + 1.0)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,7 +257,20 @@ mod tests {
             nodes.insert(format!("n{i}"), json!({"label": "共通 詞"}));
         }
         nodes.insert("r".into(), json!({"label": "共通 稀有"}));
-        let w = term_weights(&nodes, &["共通".to_string(), "稀有".to_string()]);
+        let df: Vec<usize> = ["共通".to_string(), "稀有".to_string()]
+            .iter()
+            .map(|term| {
+                nodes
+                    .values()
+                    .filter(|n| {
+                        crate::index::node_identity_text(n)
+                            .to_lowercase()
+                            .contains(term)
+                    })
+                    .count()
+            })
+            .collect();
+        let w = weights_from_df(&df, nodes.len() as u64);
         assert!(w[1] > w[0], "{w:?}");
     }
 

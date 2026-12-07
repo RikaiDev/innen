@@ -199,10 +199,8 @@ fn doctor_stale_index_is_1() {
         report.checks[2].detail
     );
     assert!(
-        report.checks[2]
-            .detail
-            .contains("index has 3 events, journal has 4"),
-        "detail names both counts: {}",
+        report.checks[2].detail.contains("the build covered"),
+        "detail names the journal's growth past the build: {}",
         report.checks[2].detail
     );
     assert!(
@@ -278,23 +276,22 @@ fn doctor_detects_same_id_content_change_without_mutating_index() {
     let dir = tempfile::tempdir().expect("tempdir");
     fixture_two_nodes_one_edge(dir.path());
     crate::index::build(dir.path()).expect("build");
-    let journal = Journal::open(dir.path()).expect("reopen");
-    journal
-        .append("node.upsert", &json!({"id": "n:1", "label": "one"}))
-        .expect("duplicate n:1");
-    drop(journal);
+    // No append: the journal length stays at the build's byte count, so the
+    // LENGTH check passes and the content hash is what must fire.
     let journal_path = dir.path().join(".innen/journal.jsonl");
     let mut lines: Vec<String> = fs::read_to_string(&journal_path)
         .expect("journal")
         .lines()
         .map(str::to_owned)
         .collect();
-    let last = lines.last_mut().expect("duplicate line");
-    *last = last.replacen(
-        "\"observed_utc\":\"",
-        "\"observed_utc\":\"2099-01-01T00:00:00Z\",\"original_observed_utc\":\"",
-        1,
-    );
+    let last = lines.last_mut().expect("fixture line");
+    // Same-length mutation: a byte swap the freshness LENGTH cannot see —
+    // the build's journal hash is what catches it.
+    let mut chars: Vec<char> = last.chars().collect();
+    if let Some(pos) = chars.iter().position(|c| c.is_ascii_digit()) {
+        chars[pos] = if chars[pos] == '0' { '1' } else { '0' };
+    }
+    *last = chars.into_iter().collect();
     fs::write(&journal_path, format!("{}\n", lines.join("\n"))).expect("rewrite fixture");
     let before_index = snapshot_innen(dir.path());
     let report = run(dir.path());

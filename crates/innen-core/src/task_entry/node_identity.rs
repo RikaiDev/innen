@@ -5,6 +5,28 @@ use serde_json::Value;
 
 use crate::graph::NodeType;
 
+/// The node payloads behind one query, addressed by id. The replay path
+/// holds the full materialized map; the persistent path point-reads redb
+/// through a memoized [`crate::index::NodeView`] — one API, no full-graph
+/// parse on the persistent side.
+pub(crate) enum NodeSource<'a> {
+    Full(&'a std::collections::HashMap<String, Value>),
+    Lazy(&'a crate::index::NodeView),
+}
+
+impl NodeSource<'_> {
+    /// The node for `id`, or None when this query's graph does not hold it.
+    /// The replay path's `&nodes[id]` panics on absence; ranked ids always
+    /// come from the same build that serves them, so absence here means a
+    /// failed point read — skipping matches the map's absent case.
+    pub(crate) fn get(&self, id: &str) -> Option<Value> {
+        match self {
+            NodeSource::Full(map) => map.get(id).cloned(),
+            NodeSource::Lazy(view) => view.get(id).map(|node| (*node).clone()),
+        }
+    }
+}
+
 /// Helper to extract text from a node.
 pub(super) fn node_text<'a>(node: &'a Value, key: &str) -> &'a str {
     node.get(key).and_then(|v| v.as_str()).unwrap_or("")
@@ -33,45 +55,9 @@ pub fn node_searchable_text(node: &Value) -> String {
 /// for evidence search, but a generic body term must not make an unrelated
 /// node a candidate for a named task.
 pub(super) fn node_identity_text(node: &Value) -> String {
-    let mut parts = Vec::new();
-    for key in [
-        "label",
-        "name",
-        "aliases",
-        "alias",
-        "path",
-        "document_id",
-        "revision_id",
-    ] {
-        match node.get(key) {
-            Some(Value::String(s)) if !s.is_empty() => parts.push(s.clone()),
-            Some(Value::Array(values)) => parts.extend(
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            ),
-            _ => {}
-        }
-    }
-    parts.join(" ")
+    crate::index::node_identity_text(node)
 }
 
 pub(super) fn node_anchor_text(node: &Value) -> String {
-    let mut parts = Vec::new();
-    for key in ["label", "name", "aliases", "alias"] {
-        match node.get(key) {
-            Some(Value::String(s)) if !s.is_empty() => parts.push(s.clone()),
-            Some(Value::Array(values)) => parts.extend(
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            ),
-            _ => {}
-        }
-    }
-    parts.join(" ")
+    crate::index::node_anchor_text(node)
 }

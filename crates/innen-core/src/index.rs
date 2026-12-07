@@ -146,14 +146,8 @@ pub fn ensure_tokenizer(index: &tantivy::Index) {
 ///   + [`ensure_tokenizer`] (same contract as query's throwaway in-RAM
 ///     index: text is `label`, or `label + " " + body`; docs added in sorted
 ///     id order).
-const EVENTS: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("events");
 const NODES: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("nodes");
 const EDGES: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("edges");
-/// Build metadata (`journal_len` — the journal byte length this index was
-/// built to — and `built_at_utc`). Readers compare it against the journal's
-/// current length to report staleness instead of silently serving an index
-/// that predates recent events.
-const META: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("meta");
 
 /// Derived-index build failure: journal I/O, filesystem I/O, tantivy, redb.
 /// Corrupt `index.redb`/`fts` bytes surface here; recover via [`rebuild`].
@@ -165,6 +159,8 @@ pub enum IndexError {
     Io(#[from] std::io::Error),
     #[error("tantivy: {0}")]
     Tantivy(#[from] tantivy::TantivyError),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("redb: {0}")]
     Redb(#[from] redb::Error),
 }
@@ -198,6 +194,68 @@ fn redb_path(root: &Path) -> PathBuf {
 
 fn fts_path(root: &Path) -> PathBuf {
     root.join(".innen").join("fts")
+}
+
+fn nodes_identity_path(root: &Path) -> PathBuf {
+    root.join(".innen").join("nodes.identity.tsv")
+}
+
+fn edges_path(root: &Path) -> PathBuf {
+    root.join(".innen").join("edges.tsv")
+}
+
+fn meta_path(root: &Path) -> PathBuf {
+    root.join(".innen").join("index.meta.json")
+}
+
+/// THE identity-text contract: the fields a literal seed match may hit,
+/// space-joined — the exact string the replay path's admission gates read
+/// after `to_lowercase()`. Lives beside [`node_searchable_text`] so the
+/// sidecar and the replay path share one definition.
+pub fn node_identity_text(node: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    for key in [
+        "label",
+        "name",
+        "aliases",
+        "alias",
+        "path",
+        "document_id",
+        "revision_id",
+    ] {
+        match node.get(key) {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => parts.push(s.clone()),
+            Some(serde_json::Value::Array(values)) => parts.extend(
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
+            _ => {}
+        }
+    }
+    parts.join(" ")
+}
+
+/// THE anchor-text contract: the named-entity fields (label, name, aliases,
+/// alias) space-joined — what `has_entity_anchor` matches against.
+pub fn node_anchor_text(node: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    for key in ["label", "name", "aliases", "alias"] {
+        match node.get(key) {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => parts.push(s.clone()),
+            Some(serde_json::Value::Array(values)) => parts.extend(
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
+            _ => {}
+        }
+    }
+    parts.join(" ")
 }
 
 /// THE searchable-text contract: the exact node fields the FTS index covers,
@@ -240,22 +298,35 @@ pub fn node_searchable_text(node: &serde_json::Value) -> String {
     parts.join(" ")
 }
 
-/// Full replay over the journal into redb + tantivy (idempotent rerun:
-/// redb keys are overwritten and the FTS segment is cleared before
-/// re-adding, so a second `build` converges to the same state).
+/// Full replay over the journal into the derived index, published atomically.
+///
+/// Every artifact is built under a temporary name and renamed into place, so
+/// a reader never observes a half-built index and `index.redb` is COMPACT on
+/// every publication. The previous build opened the existing file and
+/// overwrote keys in place: the file never shrank, its freed tree grew with
+/// every rebuild, and `Database::open` itself cost 125 s on a 2.87 GB file
+/// (measured 2026-12-07) before a single row was read.
+///
+/// The journal's raw entries are no longer copied into redb. The journal IS
+/// the event store — one source of truth — and the events copy existed to
+/// answer one question (is the index fresh?) that `meta.json`'s
+/// `journal_len` answers from 100 bytes; the doctor's freshness check
+/// walked every duplicated row on both sides to ask it.
+///
+/// Two sidecars carry what the query path used to parse out of 47k node
+/// JSONs (59 s measured): `nodes.identity.tsv` — the per-node identity and
+/// search text fields, pre-lowercased, control-char delimited — feeds the
+/// literal seed scan as a plain-text stream, and `edges.tsv` (sorted by
+/// from) parses in milliseconds. Field values are sanitized: \x1f (field),
+/// \x1e (element) and line breaks become spaces, so a value containing
+/// control characters is match-joined where the replay path would see them
+/// verbatim — a boundary noted here rather than encoded around.
 ///
 /// Replay is unfiltered (`as_of = None`, `include_expired = true`): history
 /// and retracted rows are preserved in the derived files; per-query
 /// filtering stays with the reader.
-///
-/// The write is two-phase and non-atomic (redb commit, then tantivy commit);
-/// a crash in between can leave a new redb beside a stale `fts/` until the
-/// next build. An existing `fts/` is reused via `open_in_dir`, falling back
-/// to `create` only when open fails — [`rebuild`] (which removes `fts/`
-/// first) is the reliable recovery path for corrupt derived bytes.
 pub fn build(root: &Path) -> Result<(), IndexError> {
     std::fs::create_dir_all(root.join(".innen"))?;
-    std::fs::create_dir_all(fts_path(root))?;
 
     let journal = Journal::open(root)?;
     let entries = journal.read_all()?;
@@ -271,18 +342,12 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
         .collect();
     let materialized = materialize(&events, None, true);
 
-    // --- redb (one write txn; journal ops are monotonic in keys, so
-    // --- overwrite converges; full reset is `rebuild`).
-    let db = redb::Database::create(redb_path(root))?;
+    // --- redb (nodes + edges only), written to a temp file and renamed.
+    let redb_tmp = root.join(".innen").join("index.redb.tmp");
+    let _ = std::fs::remove_file(&redb_tmp);
+    let db = redb::Database::create(&redb_tmp)?;
     {
         let txn = db.begin_write()?;
-        {
-            let mut table = txn.open_table(EVENTS)?;
-            for entry in &entries {
-                let raw = serde_json::to_string(entry).expect("journal entry serializes");
-                table.insert(entry.id.as_str(), raw.as_str())?;
-            }
-        }
         {
             let mut table = txn.open_table(NODES)?;
             for (id, node) in &materialized.nodes {
@@ -315,31 +380,121 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
                 table.insert(key.as_str(), raw.as_str())?;
             }
         }
-        {
-            // The journal byte length this build covers: readers report
-            // staleness against the journal's current length instead of
-            // silently serving results that predate recent events.
-            let journal_len = journal_file_len(root);
-            let mut table = txn.open_table(META)?;
-            table.insert("journal_len", journal_len.to_string().as_str())?;
-            table.insert("built_at_utc", crate::journal::observed_utc_now().as_str())?;
-        }
         txn.commit()?;
     }
+    drop(db);
+    std::fs::rename(&redb_tmp, redb_path(root))?;
 
-    // --- tantivy (open-or-create; clear, then reindex in sorted id order).
+    // --- identity sidecar: one line per node, fields in fixed order, all
+    // --- pre-lowercased (the scan compares lowercased text against the
+    // --- query's terms, exactly as the replay path lowercases per node).
+    let identity_tmp = root.join(".innen").join("nodes.identity.tsv.tmp");
+    {
+        use std::io::Write as _;
+        let field = |node: &serde_json::Value, key: &str| -> String {
+            node.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase()
+        };
+        let array_field = |node: &serde_json::Value, key: &str| -> String {
+            match node.get(key) {
+                Some(serde_json::Value::String(s)) => s.to_lowercase(),
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase)
+                    .collect::<Vec<_>>()
+                    .join("\x1e"),
+                _ => String::new(),
+            }
+        };
+        let sanitize = |s: String| s.replace(['\x1f', '\x1e', '\n', '\r'], " ");
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&identity_tmp)?);
+        let mut ids: Vec<&String> = materialized.nodes.keys().collect();
+        ids.sort();
+        for id in ids {
+            let node = &materialized.nodes[id];
+            let columns = [
+                sanitize(id.to_lowercase()),
+                sanitize(field(node, "label")),
+                sanitize(field(node, "name")),
+                sanitize(array_field(node, "aliases")),
+                sanitize(field(node, "alias")),
+                sanitize(field(node, "path")),
+                sanitize(field(node, "document_id")),
+                sanitize(field(node, "revision_id")),
+                sanitize(node_identity_text(node).to_lowercase()),
+                sanitize(node_anchor_text(node).to_lowercase()),
+                sanitize(node_searchable_text(node).to_lowercase()),
+            ];
+            writeln!(out, "{}", columns.join("\x1f"))?;
+        }
+        out.flush()?;
+    }
+    std::fs::rename(&identity_tmp, nodes_identity_path(root))?;
+
+    // --- edges sidecar: sorted by from, parsed per query in milliseconds.
+    let edges_tmp = root.join(".innen").join("edges.tsv.tmp");
+    {
+        use std::io::Write as _;
+        let sanitize = |s: String| s.replace(['\t', '\n', '\r'], " ");
+        let mut sorted: Vec<&crate::graph::StoredEdge> = materialized.edges.iter().collect();
+        sorted.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&edges_tmp)?);
+        for edge in sorted {
+            writeln!(
+                out,
+                "{}",
+                [
+                    sanitize(edge.from.clone()),
+                    sanitize(edge.edge.to_string()),
+                    sanitize(edge.to.clone()),
+                    edge.weight.map(|w| w.to_string()).unwrap_or_default(),
+                    sanitize(edge.valid_from.clone()),
+                    edge.valid_until.clone().unwrap_or_default(),
+                    if edge.retracted { "1" } else { "0" }.to_string(),
+                    sanitize(edge.observed_utc.clone()),
+                    edge.provenance.clone().unwrap_or_default(),
+                ]
+                .join("\t")
+            )?;
+        }
+        out.flush()?;
+    }
+    std::fs::rename(&edges_tmp, edges_path(root))?;
+
+    // --- meta.json: the freshness facts, read without opening the redb.
+    // The hash lets the doctor detect a same-length journal REWRITE (the
+    // journal is append-only by contract; a mutation is corruption), which a
+    // byte length alone cannot see. Per-QUERY staleness stays on the cheap
+    // byte length; content verification is the doctor's offline job.
+    let journal_len = journal_file_len(root);
+    let journal_sha256 = std::fs::read(root.join(".innen").join("journal.jsonl"))
+        .map(|bytes| crate::ids::sha256_hex(&bytes))
+        .unwrap_or_else(|_| crate::ids::sha256_hex(&[]));
+    let meta = serde_json::json!({
+        "journal_len": journal_len,
+        "journal_sha256": journal_sha256,
+        "built_at_utc": crate::journal::observed_utc_now(),
+        "node_count": materialized.nodes.len(),
+    });
+    let meta_tmp = root.join(".innen").join("index.meta.json.tmp");
+    std::fs::write(&meta_tmp, serde_json::to_vec(&meta)?)?;
+    std::fs::rename(&meta_tmp, meta_path(root))?;
+
+    // --- tantivy, built into a temp directory and swapped into place.
     let index_schema = schema();
     let body_field = index_schema.get_field("body").expect("schema defines body");
     let id_field = index_schema.get_field("id").expect("schema defines id");
-    let fts = fts_path(root);
-    let index = match Index::open_in_dir(&fts) {
-        Ok(index) => index,
-        Err(_) => Index::create_in_dir(&fts, index_schema)?,
-    };
+    let fts_tmp = root.join(".innen").join("fts.tmp");
+    let _ = std::fs::remove_dir_all(&fts_tmp);
+    std::fs::create_dir_all(&fts_tmp)?;
+    let index = Index::create_in_dir(&fts_tmp, index_schema)?;
     ensure_tokenizer(&index);
     {
         let mut writer = index.writer(15_000_000)?;
-        writer.delete_all_documents()?;
         let mut ids: Vec<&String> = materialized.nodes.keys().collect();
         ids.sort();
         for id in ids {
@@ -352,6 +507,13 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
         }
         writer.commit()?;
     }
+    let fts = fts_path(root);
+    match std::fs::remove_dir_all(&fts) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    std::fs::rename(&fts_tmp, &fts)?;
     Ok(())
 }
 
@@ -396,70 +558,203 @@ fn journal_file_len(root: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// The derived index read back into memory: the materialized node snapshot
-/// and UNFILTERED edge rows from `index.redb` (the per-query validity filter
-/// stays with the reader, exactly like journal replay — nodes are never
-/// validity-filtered), the on-disk FTS index, and the journal byte length
-/// the build covered.
-pub struct PersistentGraph {
-    pub graph: crate::graph::Materialized,
+/// The derived index, read LAZILY: nothing loads the whole graph. Node
+/// payloads point-read from redb (parsed once per id, memoized); the literal
+/// seed scan streams `nodes.identity.tsv` as plain text; edges parse from
+/// `edges.tsv` (thousands of rows, milliseconds); `meta.json` carries the
+/// freshness facts. The full-graph load this replaces iterated and parsed
+/// every row on every query — 59 s for 47,319 nodes, measured 2026-12-07 —
+/// on top of a 125 s redb open that the atomic-republish build fixed.
+pub struct LazyGraph {
+    pub meta: DerivedMeta,
     pub fts: Index,
-    pub journal_len_at_build: u64,
+    pub nodes: NodeView,
 }
 
-/// Read the derived index. Unknown edge names deserialize with the same
-/// tolerance replay has (they map to `Custom`); a row that fails to
-/// deserialize is skipped rather than failing the whole load — the journal
-/// remains the source of truth and `innen index rebuild` restores the
-/// derived bytes.
-pub fn load_persistent_graph(root: &Path) -> Result<PersistentGraph, IndexError> {
-    use redb::{ReadableDatabase, ReadableTable};
-    let db = redb::Database::open(redb_path(root))?;
-    let txn = db.begin_read()?;
-    let mut nodes: std::collections::HashMap<String, serde_json::Value> =
-        std::collections::HashMap::new();
-    if let Ok(table) = txn.open_table(NODES) {
-        for row in table.iter()? {
-            let (key, value) = row?;
-            let Ok(node) = serde_json::from_str::<serde_json::Value>(value.value()) else {
-                continue;
-            };
-            nodes.insert(key.value().to_string(), node);
-        }
+/// The build facts (`meta.json`): the journal byte length this build covers
+/// and the node count the seed scans need for term weighting.
+#[derive(Debug, Clone)]
+pub struct DerivedMeta {
+    pub journal_len: u64,
+    pub node_count: u64,
+}
+
+impl DerivedMeta {
+    fn read(root: &Path) -> Option<DerivedMeta> {
+        let raw = std::fs::read(meta_path(root)).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        Some(DerivedMeta {
+            journal_len: value.get("journal_len")?.as_u64()?,
+            node_count: value.get("node_count")?.as_u64()?,
+        })
     }
-    let mut edges: Vec<crate::graph::StoredEdge> = Vec::new();
-    if let Ok(table) = txn.open_table(EDGES) {
-        for row in table.iter()? {
-            let (_, value) = row?;
-            let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(value.value()) else {
-                continue;
-            };
-            for row in list {
-                let Some(edge) = stored_edge_from_json(&row) else {
-                    continue;
-                };
-                edges.push(edge);
+}
+
+/// Point reads into the redb node table, parsed once per id and memoized.
+/// The query pipeline touches a bounded candidate set, so a full-graph
+/// parse is pure waste; a cold point read costs a few B-tree pages.
+pub struct NodeView {
+    db: redb::Database,
+    cache: std::sync::Mutex<
+        std::collections::HashMap<String, Option<std::sync::Arc<serde_json::Value>>>,
+    >,
+}
+
+impl NodeView {
+    fn open(root: &Path) -> Option<NodeView> {
+        let db = redb::Database::open(redb_path(root)).ok()?;
+        Some(NodeView {
+            db,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    /// The node payload for `id`, or None when the graph does not hold it.
+    pub fn get(&self, id: &str) -> Option<std::sync::Arc<serde_json::Value>> {
+        if let Ok(cache) = self.cache.lock() {
+            if let Some(cached) = cache.get(id) {
+                return cached.clone();
             }
         }
+        use redb::ReadableDatabase as _;
+        let parsed = (|| -> Option<std::sync::Arc<serde_json::Value>> {
+            let txn = self.db.begin_read().ok()?;
+            let table = txn.open_table(NODES).ok()?;
+            let value = table.get(id).ok()??;
+            let node = serde_json::from_str::<serde_json::Value>(value.value()).ok()?;
+            Some(std::sync::Arc::new(node))
+        })();
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(id.to_string(), parsed.clone());
+        }
+        parsed
     }
-    let journal_len_at_build = txn
-        .open_table(META)
-        .ok()
-        .and_then(|table| table.get("journal_len").ok())
-        .and_then(|guard| guard.and_then(|g| g.value().parse::<u64>().ok()))
-        .unwrap_or(0);
-    let fts = Index::open_in_dir(fts_path(root))?;
-    ensure_tokenizer(&fts);
-    Ok(PersistentGraph {
-        graph: crate::graph::Materialized { nodes, edges },
-        fts,
-        journal_len_at_build,
+}
+
+/// One `nodes.identity.tsv` record: the per-node fields the literal seed
+/// scan matches against, pre-lowercased at build. `aliases` splits back
+/// into elements on \x1e so per-element admission checks stay exact.
+#[derive(Debug, Clone)]
+pub struct IdentityLine {
+    pub id: String,
+    pub label: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub alias: String,
+    pub path: String,
+    pub document_id: String,
+    pub revision_id: String,
+    pub identity: String,
+    pub anchor: String,
+    pub searchable: String,
+}
+
+fn parse_identity_line(line: &str) -> Option<IdentityLine> {
+    let mut fields = line.split('\x1f');
+    let id = fields.next()?.to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let next = |fields: &mut std::str::Split<'_, char>| fields.next().map(str::to_string);
+    let label = next(&mut fields)?;
+    let name = next(&mut fields)?;
+    let aliases: Vec<String> = next(&mut fields)?
+        .split('\x1e')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let alias = next(&mut fields)?;
+    let path = next(&mut fields)?;
+    let document_id = next(&mut fields)?;
+    let revision_id = next(&mut fields)?;
+    let identity = next(&mut fields)?;
+    let anchor = next(&mut fields)?;
+    let searchable = next(&mut fields)?;
+    Some(IdentityLine {
+        id,
+        label,
+        name,
+        aliases,
+        alias,
+        path,
+        document_id,
+        revision_id,
+        identity,
+        anchor,
+        searchable,
     })
 }
 
+/// Stream every identity record in id order. The scan visits all of them —
+/// plain text, no JSON parsing — which is the whole point of the sidecar.
+pub fn for_each_identity_line(
+    root: &Path,
+    visit: &mut dyn FnMut(IdentityLine),
+) -> std::io::Result<u64> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(nodes_identity_path(root))?;
+    let mut count = 0u64;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(record) = parse_identity_line(&line) {
+            count += 1;
+            visit(record);
+        }
+    }
+    Ok(count)
+}
+
+/// Every stored edge row, parsed from the sidecar in milliseconds. Rows are
+/// UNFILTERED (validity/retraction stay with the reader, exactly like
+/// journal replay); unknown edge names deserialize with replay's tolerance.
+pub fn load_edges(root: &Path) -> std::io::Result<Vec<crate::graph::StoredEdge>> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(edges_path(root))?;
+    let mut edges = Vec::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let from = fields.next().unwrap_or("").to_string();
+        let ty = fields.next().unwrap_or("");
+        let to = fields.next().unwrap_or("").to_string();
+        let weight = fields.next().unwrap_or("").parse::<f32>().ok();
+        let valid_from = fields.next().unwrap_or("").to_string();
+        let valid_until = fields.next().unwrap_or("").to_string();
+        let valid_until = (!valid_until.is_empty()).then_some(valid_until);
+        let retracted = fields.next().unwrap_or("0") == "1";
+        let observed_utc = fields.next().unwrap_or("").to_string();
+        let provenance = fields.next().unwrap_or("").to_string();
+        let provenance = (!provenance.is_empty()).then_some(provenance);
+        let edge_type = ty
+            .parse::<crate::graph::EdgeType>()
+            .unwrap_or_else(|never| match never {});
+        if from.is_empty() || to.is_empty() {
+            continue;
+        }
+        edges.push(crate::graph::StoredEdge {
+            from,
+            edge: edge_type,
+            to,
+            weight,
+            valid_from,
+            valid_until,
+            retracted,
+            observed_utc,
+            provenance,
+        });
+    }
+    Ok(edges)
+}
+
 type QueryGraphCache = Option<(
-    (u64, std::time::SystemTime, std::time::SystemTime),
-    std::sync::Arc<PersistentGraph>,
+    (u64, std::time::SystemTime, u64, std::time::SystemTime),
+    std::sync::Arc<LazyGraph>,
 )>;
 
 fn query_graph_cache_slot() -> &'static std::sync::Mutex<QueryGraphCache> {
@@ -468,19 +763,20 @@ fn query_graph_cache_slot() -> &'static std::sync::Mutex<QueryGraphCache> {
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// The persistent graph cached against the derived files' own state: an
-/// `innen index rebuild` replaces `index.redb`, the key changes, and the
-/// next query reloads. Journal growth does NOT invalidate the cache —
-/// staleness is reported per query (the `index_stale` payload field in
-/// task_entry) instead of forcing a multi-second reload into the query's
-/// latency budget.
-pub fn query_graph_cached(root: &Path) -> Option<std::sync::Arc<PersistentGraph>> {
+/// The lazy derived graph cached against the derived files' own state: an
+/// `innen index rebuild` replaces `index.redb` and `index.meta.json`, the
+/// key changes, and the next query reopens. Journal growth does NOT
+/// invalidate the cache — staleness is reported per query (the
+/// `index_stale` payload field in task_entry) instead of forcing a reload
+/// into the query's latency budget.
+pub fn query_graph_cached(root: &Path) -> Option<std::sync::Arc<LazyGraph>> {
     let redb_meta = std::fs::metadata(redb_path(root)).ok()?;
-    let fts_meta = std::fs::metadata(fts_path(root)).ok()?;
+    let meta_path_meta = std::fs::metadata(meta_path(root)).ok()?;
     let key = (
         redb_meta.len(),
         redb_meta.modified().ok()?,
-        fts_meta.modified().ok()?,
+        meta_path_meta.len(),
+        meta_path_meta.modified().ok()?,
     );
     {
         let guard = query_graph_cache_slot().lock().ok()?;
@@ -490,47 +786,15 @@ pub fn query_graph_cached(root: &Path) -> Option<std::sync::Arc<PersistentGraph>
             }
         }
     }
-    let graph = std::sync::Arc::new(load_persistent_graph(root).ok()?);
+    let meta = DerivedMeta::read(root)?;
+    let fts = Index::open_in_dir(fts_path(root)).ok()?;
+    ensure_tokenizer(&fts);
+    let nodes = NodeView::open(root)?;
+    let graph = std::sync::Arc::new(LazyGraph { meta, fts, nodes });
     if let Ok(mut guard) = query_graph_cache_slot().lock() {
         *guard = Some((key, graph.clone()));
     }
     Some(graph)
-}
-
-/// One stored edge row → [`StoredEdge`], tolerating the same unknown names
-/// replay tolerates. Rows missing their endpoints are skipped.
-fn stored_edge_from_json(row: &serde_json::Value) -> Option<crate::graph::StoredEdge> {
-    let from = row.get("from")?.as_str()?.to_string();
-    let to = row.get("to")?.as_str()?.to_string();
-    let edge: crate::graph::EdgeType = row.get("type")?.as_str()?.parse().ok()?;
-    Some(crate::graph::StoredEdge {
-        from,
-        edge,
-        to,
-        weight: row.get("weight").and_then(|v| v.as_f64()).map(|w| w as f32),
-        valid_from: row
-            .get("valid_from")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        valid_until: row
-            .get("valid_until")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        retracted: row
-            .get("retracted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        observed_utc: row
-            .get("observed_utc")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        provenance: row
-            .get("provenance")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-    })
 }
 
 #[cfg(test)]
@@ -607,17 +871,12 @@ mod tests {
         total
     }
 
-    /// `(events rows, nodes rows, total edge rows)` in the derived redb.
-    /// All reads propagate via `expect` (see [`redb_edge_count`]).
-    fn redb_counts(root: &Path) -> (u64, u64, usize) {
+    /// `(nodes rows, total edge rows)` in the derived redb. All reads
+    /// propagate via `expect` (see [`redb_edge_count`]).
+    fn redb_counts(root: &Path) -> (u64, usize) {
         use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
         let db = redb::ReadOnlyDatabase::open(redb_path(root)).expect("open redb");
         let txn = db.begin_read().expect("read txn");
-        let events = txn
-            .open_table(EVENTS)
-            .expect("events table")
-            .len()
-            .expect("events len");
         let nodes = txn
             .open_table(NODES)
             .expect("nodes table")
@@ -631,7 +890,7 @@ mod tests {
                 serde_json::from_str::<Vec<serde_json::Value>>(v.value()).expect("edge list value");
             edge_rows += list.len();
         }
-        (events, nodes, edge_rows)
+        (nodes, edge_rows)
     }
 
     /// Direct tantivy read-back from the built `fts/` dir (not the query
@@ -836,7 +1095,7 @@ mod tests {
             "second build must converge to same fts ids"
         );
         // Fixture pins the converged state: 4 events, 3 nodes, 1 edge row.
-        assert_eq!(counts_first, (4, 3, 1));
+        assert_eq!(counts_first, (3, 1));
     }
 
     #[test]
@@ -859,7 +1118,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         Journal::open(dir.path()).expect("open");
         build(dir.path()).expect("build empty");
-        assert_eq!(redb_counts(dir.path()), (0, 0, 0));
+        assert_eq!(redb_counts(dir.path()), (0, 0));
         assert!(
             fts_ids(dir.path(), "alpha").is_empty(),
             "empty journal must build empty fts"
