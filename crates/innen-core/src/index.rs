@@ -696,6 +696,54 @@ impl NodeView {
         })
     }
 
+    /// The node payloads for many ids in ONE read transaction. The query
+    /// pipeline's first touch (the FTS admission loop) batch-loads its hit
+    /// set here: per-id transactions cost ~7 ms each on this store, which
+    /// put 93 hits at 663 ms — more than the whole rest of the query.
+    pub fn get_many(
+        &self,
+        ids: &[String],
+    ) -> std::collections::HashMap<String, Option<std::sync::Arc<serde_json::Value>>> {
+        use redb::ReadableDatabase as _;
+        let mut out: std::collections::HashMap<String, Option<std::sync::Arc<serde_json::Value>>> =
+            std::collections::HashMap::new();
+        let mut misses: Vec<&String> = Vec::new();
+        if let Ok(cache) = self.cache.lock() {
+            for id in ids {
+                if let Some(cached) = cache.get(id) {
+                    out.insert((*id).clone(), cached.clone());
+                } else {
+                    misses.push(id);
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let loaded = (|| -> Option<std::collections::HashMap<String, Option<std::sync::Arc<serde_json::Value>>>> {
+                let txn = self.db.begin_read().ok()?;
+                let table = txn.open_table(NODES).ok()?;
+                let mut loaded = std::collections::HashMap::new();
+                for id in &misses {
+                    let parsed = table
+                        .get(id.as_str())
+                        .ok()
+                        .flatten()
+                        .and_then(|value| serde_json::from_str::<serde_json::Value>(value.value()).ok())
+                        .map(std::sync::Arc::new);
+                    loaded.insert((*id).clone(), parsed);
+                }
+                Some(loaded)
+            })()
+            .unwrap_or_default();
+            if let Ok(mut cache) = self.cache.lock() {
+                for (id, parsed) in &loaded {
+                    cache.insert(id.clone(), parsed.clone());
+                }
+            }
+            out.extend(loaded);
+        }
+        out
+    }
+
     /// The node payload for `id`, or None when the graph does not hold it.
     pub fn get(&self, id: &str) -> Option<std::sync::Arc<serde_json::Value>> {
         if let Ok(cache) = self.cache.lock() {
@@ -868,6 +916,14 @@ fn query_graph_cache_slot() -> &'static std::sync::Mutex<QueryGraphCache> {
 /// `index_stale` payload field in task_entry) instead of forcing a reload
 /// into the query's latency budget.
 pub fn query_graph_cached(root: &Path) -> Option<std::sync::Arc<LazyGraph>> {
+    let timing = std::env::var("INNEN_TIMING").is_ok();
+    let mut stage = std::time::Instant::now();
+    let mut log_stage = |label: &str| {
+        if timing {
+            eprintln!("timing: {label} = {:?}", stage.elapsed());
+            stage = std::time::Instant::now();
+        }
+    };
     let redb_meta = std::fs::metadata(redb_path(root)).ok()?;
     let meta_path_meta = std::fs::metadata(meta_path(root)).ok()?;
     let key = (
@@ -887,7 +943,9 @@ pub fn query_graph_cached(root: &Path) -> Option<std::sync::Arc<LazyGraph>> {
     let meta = DerivedMeta::read(root)?;
     let fts = Index::open_in_dir(fts_path(root)).ok()?;
     ensure_tokenizer(&fts);
+    log_stage("fts open");
     let nodes = NodeView::open(root)?;
+    log_stage("redb open");
     let graph = std::sync::Arc::new(LazyGraph { meta, fts, nodes });
     if let Ok(mut guard) = query_graph_cache_slot().lock() {
         *guard = Some((key, graph.clone()));

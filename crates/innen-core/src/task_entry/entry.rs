@@ -36,6 +36,17 @@ use super::query_terms::{
 use super::traversal::{best_scored_focus, traverse_candidates};
 use super::types::TaskEntryOptions;
 
+/// Phase timing for the retrieval pipeline, printed when INNEN_TIMING is
+/// set: the receipt behind the 500 ms acceptance.
+fn timed<R>(label: &str, run: impl FnOnce() -> R) -> R {
+    let started = std::time::Instant::now();
+    let out = run();
+    if std::env::var("INNEN_TIMING").is_ok() {
+        eprintln!("timing: {label} = {:?}", started.elapsed());
+    }
+    out
+}
+
 /// Main entry point for task-context retrieval.
 pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, String> {
     // 1. Check journal presence without creating cwd/.innen
@@ -119,7 +130,7 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     };
 
     let reader = index.reader().map_err(|e| e.to_string())?;
-    let searcher = reader.searcher();
+    let searcher = timed("reader+searcher", || reader.searcher());
 
     // 3. Search seeds: Tantivy FTS + literal substring
     let terms = extract_query_terms(&options.q);
@@ -151,8 +162,10 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
             sanitized
         };
 
-        if let Ok(parsed) = parser.parse_query(&query_text) {
-            if let Ok(top) = searcher.search(&parsed, &TopDocs::with_limit(100).order_by_score()) {
+        if let Ok(parsed) = timed("fts parse", || parser.parse_query(&query_text)) {
+            if let Ok(top) = timed("fts search", || {
+                searcher.search(&parsed, &TopDocs::with_limit(100).order_by_score())
+            }) {
                 let mut scored: Vec<(String, f32)> = Vec::new();
                 for (bm25, addr) in top {
                     if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
@@ -181,19 +194,26 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     let allow_partial_identity = has_asset_edit_intent(&options.q);
     let mut candidate_scores: BTreeMap<String, (f64, String)> = BTreeMap::new(); // id -> (score, why)
 
-    for (id, fts_score) in &fts_scores {
-        let Some(node) = nodes_src.get(id) else {
-            continue;
-        };
-        let admitted = if entity_terms.is_empty() {
-            has_all_search_terms(&node, &identity_terms)
-        } else {
-            has_entity_anchor(&node, &entity_terms) || has_all_search_terms(&node, &identity_terms)
-        };
-        if admitted {
-            candidate_scores.insert(id.clone(), (*fts_score, "fts_identity_match".to_string()));
+    timed("fts admission", || {
+        // One batched point-read for the whole hit set (per-id transactions
+        // cost ~7 ms each on this store).
+        let hit_ids: Vec<String> = fts_scores.keys().cloned().collect();
+        let hit_nodes: std::collections::HashMap<String, Value> = nodes_src.get_many(&hit_ids);
+        for (id, fts_score) in &fts_scores {
+            let Some(node) = hit_nodes.get(id) else {
+                continue;
+            };
+            let admitted = if entity_terms.is_empty() {
+                has_all_search_terms(&node, &identity_terms)
+            } else {
+                has_entity_anchor(&node, &entity_terms)
+                    || has_all_search_terms(&node, &identity_terms)
+            };
+            if admitted {
+                candidate_scores.insert(id.clone(), (*fts_score, "fts_identity_match".to_string()));
+            }
         }
-    }
+    });
 
     // The literal seed scan, per path: the persistent path streams the
     // identity sidecar (accumulating document frequencies for this query's
@@ -216,9 +236,13 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
                 q_lower: &q_lower,
                 allow_partial_identity,
             };
+            let scan_started = std::time::Instant::now();
             let (df_terms, df) =
                 literal_candidate_scores_scan(root, &nodes_src, &query, &mut candidate_scores)
                     .map_err(|e| e.to_string())?;
+            if std::env::var("INNEN_TIMING").is_ok() {
+                eprintln!("timing: identity scan = {:?}", scan_started.elapsed());
+            }
             let n = pg.meta.node_count;
             let weights_for = |list: &[String]| -> Vec<f64> {
                 let frequencies: Vec<usize> = list
@@ -283,7 +307,8 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         unmatched_terms = found.unmatched;
         fallback_truncated = found.truncated;
     }
-    let (ranked_candidates, shown_label, folded_ids) = fold_ranked(ranked_candidates, &nodes_src);
+    let (ranked_candidates, shown_label, folded_ids) =
+        timed("fold", || fold_ranked(ranked_candidates, &nodes_src));
     let partial = !unmatched_terms.is_empty()
         || ranked_candidates
             .iter()
@@ -291,15 +316,19 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
 
     // 6. Bounded, typed relationship traversal from candidates
     let (linked_projects, connected_decisions, candidate_status_map, approved_candidates) =
-        traverse_candidates(&ranked_candidates, &nodes_src, &edges);
+        timed("traverse", || {
+            traverse_candidates(&ranked_candidates, &nodes_src, &edges)
+        });
 
-    let focus = best_scored_focus(
-        &ranked_candidates,
-        &nodes_src,
-        &edges,
-        &terms,
-        &weights_terms,
-    );
+    let focus = timed("focus", || {
+        best_scored_focus(
+            &ranked_candidates,
+            &nodes_src,
+            &edges,
+            &terms,
+            &weights_terms,
+        )
+    });
     drop_accounted_terms(&mut unmatched_terms, &focus.constraints);
     // Per-term matches are weak evidence of ownership; claim only the
     // projects of the best-covered candidates.

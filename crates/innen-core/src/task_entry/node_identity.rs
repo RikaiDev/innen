@@ -25,6 +25,23 @@ impl NodeSource<'_> {
             NodeSource::Lazy(view) => view.get(id).map(|node| (*node).clone()),
         }
     }
+
+    /// Many nodes in one batch: the persistent path serves them from a
+    /// single read transaction (the per-id transaction cost dominated the
+    /// FTS admission loop — 93 hits at ~7 ms each).
+    pub(crate) fn get_many(&self, ids: &[String]) -> std::collections::HashMap<String, Value> {
+        match self {
+            NodeSource::Full(map) => ids
+                .iter()
+                .filter_map(|id| map.get(id).cloned().map(|node| (id.clone(), node)))
+                .collect(),
+            NodeSource::Lazy(view) => view
+                .get_many(ids)
+                .into_iter()
+                .filter_map(|(id, node)| node.map(|node| (id, (*node).clone())))
+                .collect(),
+        }
+    }
 }
 
 /// Helper to extract text from a node.
