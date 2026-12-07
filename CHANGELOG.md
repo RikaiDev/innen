@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.27.0] - 2026-12-08
+
+The query-latency acceptance, measured: **145 s → 0.26 s** per query on
+the production knowledge base (47k nodes, 1 GB journal) — under the
+500 ms line on a host that is itself under swap pressure.
+
+### Changed
+
+- **Lazy derived index**: node payloads point-read redb through a
+  memoized view; the literal seed scan streams a pre-lowercased identity
+  sidecar (12 MB) instead of parsing 47k node JSONs; edges parse from a
+  from-sorted sidecar; document frequencies ride the scan's single pass.
+  The journal replay remains verbatim as the fallback for missing or
+  corrupt derived files.
+- **build() republishes atomically** (temp + rename): the redb is compact
+  on every publication — the previous build opened the existing file and
+  overwrote keys in place, so its freed tree grew until `Database::open`
+  itself cost 125 s.
+- **Artifact node bodies are capped** (2,048 chars, `body_truncated`
+  flag) — 97% of the graph's mass was journal-replayed file text (one
+  195 MB harvest file made its node 45% of the graph by itself). The
+  full text stays at the file the provenance path points to.
+- **`innen harvest --slim-bodies`** re-journals capped bodies for
+  existing fat Artifacts (idempotent, last-upsert-per-id); the derived
+  index slims on the next rebuild.
+- The journal's raw entries are no longer duplicated into redb — the
+  journal is the event store; meta.json (journal_len + sha256) answers
+  freshness for the doctor, byte length for the per-query staleness
+  report.
+- The identity sidecar keeps node ids in their ORIGINAL case (a
+  lowercased id made every mixed-case candidate vanish from its own
+  graph) and drops the searchable column (the admission gate reads the
+  candidate's payload through a bounded point read).
+- INNEN_TIMING phase instrumentation covers the whole pipeline — the
+  receipt is decomposition, not assertion.
+
+### Fixed
+
+- Mixed-case node ids vanished from their own graph through the sidecar
+  scan (regression-tested).
+- Edge provenance survives the redb round trip.
+- Measurements must use a RELEASE build: redb walks every page at open
+  under debug_assertions — 15 s of pure open cost on the same store.
+  The debug numbers above were such artifacts.
+
 ## [0.26.6] - 2026-12-07
 
 ### Changed
