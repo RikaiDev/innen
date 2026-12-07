@@ -26,6 +26,9 @@ mod persistent_index {
         let journal = Journal::open(root).expect("journal");
         for (id, label, name) in [
             ("asset:orchid", "orchid atlas", "atlas of orchids"),
+            // A mixed-case id: the sidecar once lowercased it, and every
+            // literal-scan candidate vanished from its own redb graph.
+            ("asset:ORCHID-Master", "orchid master vault", ""),
             ("asset:fern", "fern guide", "guide to ferns"),
             ("project:flora", "flora project", ""),
         ] {
@@ -77,7 +80,10 @@ mod persistent_index {
         let persistent = task_entry(dir.path(), &options("orchid")).expect("persistent query");
 
         assert_eq!(legacy, persistent, "both query paths must agree exactly");
-        assert_eq!(persistent["total"], 1, "the orchid atlas is the candidate");
+        assert_eq!(
+            persistent["total"], 2,
+            "the atlas and the mixed-case master are the candidates"
+        );
     }
 
     #[test]

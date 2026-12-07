@@ -386,50 +386,150 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
     std::fs::rename(&redb_tmp, redb_path(root))?;
 
     // --- identity sidecar: one line per node, fields in fixed order, all
-    // --- pre-lowercased (the scan compares lowercased text against the
-    // --- query's terms, exactly as the replay path lowercases per node).
+    // --- pre-lowercased — and STREAMED: every column's text flows through
+    // --- lowercase+sanitize in bounded windows straight into the writer, so
+    // --- a giant node's body (the 438 MB rescue session) never materializes
+    // --- as a second full-size string. The small-field whole-string path and
+    // --- the windowed path produce identical bytes (per-char transforms;
+    // --- the one known seam is Greek final-sigma context at a window edge,
+    // --- documented here rather than encoded around).
     let identity_tmp = root.join(".innen").join("nodes.identity.tsv.tmp");
     {
         use std::io::Write as _;
-        let field = |node: &serde_json::Value, key: &str| -> String {
-            node.get(key)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase()
-        };
-        let array_field = |node: &serde_json::Value, key: &str| -> String {
+        const WINDOW: usize = 4 * 1024 * 1024;
+
+        /// One node field as its string parts (a string field is one part;
+        /// an array field is one part per non-empty element) — the same
+        /// part rules the replay path's text contracts apply.
+        fn field_parts<'a>(node: &'a serde_json::Value, key: &str) -> Vec<&'a str> {
             match node.get(key) {
-                Some(serde_json::Value::String(s)) => s.to_lowercase(),
+                Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.as_str()],
                 Some(serde_json::Value::Array(a)) => a
                     .iter()
-                    .filter_map(serde_json::Value::as_str)
+                    .filter_map(|v| v.as_str())
                     .filter(|s| !s.is_empty())
-                    .map(str::to_lowercase)
-                    .collect::<Vec<_>>()
-                    .join("\x1e"),
-                _ => String::new(),
+                    .collect(),
+                _ => Vec::new(),
             }
-        };
-        let sanitize = |s: String| s.replace(['\x1f', '\x1e', '\n', '\r'], " ");
+        }
+
+        /// Stream one text through lowercase+sanitize in bounded windows.
+        fn write_streamed(out: &mut dyn std::io::Write, text: &str) -> std::io::Result<()> {
+            let mut start = 0usize;
+            while start < text.len() {
+                let mut end = (start + WINDOW).min(text.len());
+                while end < text.len() && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == start {
+                    end = text
+                        .get(start..)
+                        .and_then(|slice| {
+                            slice
+                                .char_indices()
+                                .nth(1)
+                                .map(|(offset, _)| start + offset)
+                        })
+                        .unwrap_or(text.len());
+                }
+                let lowered = text[start..end].to_lowercase();
+                let sanitized = lowered.replace(['\x1f', '\x1e', '\n', '\r'], " ");
+                out.write_all(sanitized.as_bytes())?;
+                start = end;
+            }
+            Ok(())
+        }
+
+        /// One column: the parts joined by `sep`, every part streamed. The
+        /// separator lands only BETWEEN non-empty parts — `join` semantics.
+        fn write_column(
+            out: &mut dyn std::io::Write,
+            parts: Vec<&str>,
+            sep: &str,
+        ) -> std::io::Result<()> {
+            let mut first = true;
+            for part in parts {
+                if part.is_empty() {
+                    continue;
+                }
+                if first {
+                    first = false;
+                } else {
+                    out.write_all(sep.as_bytes())?;
+                }
+                write_streamed(out, part)?;
+            }
+            Ok(())
+        }
+
+        fn field_sep(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+            out.write_all(b"\x1f")
+        }
+
         let mut out = std::io::BufWriter::new(std::fs::File::create(&identity_tmp)?);
         let mut ids: Vec<&String> = materialized.nodes.keys().collect();
         ids.sort();
         for id in ids {
             let node = &materialized.nodes[id];
-            let columns = [
-                sanitize(id.to_lowercase()),
-                sanitize(field(node, "label")),
-                sanitize(field(node, "name")),
-                sanitize(array_field(node, "aliases")),
-                sanitize(field(node, "alias")),
-                sanitize(field(node, "path")),
-                sanitize(field(node, "document_id")),
-                sanitize(field(node, "revision_id")),
-                sanitize(node_identity_text(node).to_lowercase()),
-                sanitize(node_anchor_text(node).to_lowercase()),
-                sanitize(node_searchable_text(node).to_lowercase()),
-            ];
-            writeln!(out, "{}", columns.join("\x1f"))?;
+            let identity_parts: Vec<&str> = [
+                "label",
+                "name",
+                "aliases",
+                "alias",
+                "path",
+                "document_id",
+                "revision_id",
+            ]
+            .iter()
+            .flat_map(|key| field_parts(node, key))
+            .collect();
+            let anchor_parts: Vec<&str> = ["label", "name", "aliases", "alias"]
+                .iter()
+                .flat_map(|key| field_parts(node, key))
+                .collect();
+            let searchable_parts: Vec<&str> = [
+                "label",
+                "name",
+                "body",
+                "intent",
+                "path",
+                "document_id",
+                "revision_id",
+                "summary",
+                "aliases",
+                "alias",
+            ]
+            .iter()
+            .flat_map(|key| field_parts(node, key))
+            .collect();
+
+            // The id keeps its ORIGINAL case and bypasses the streaming
+            // lowercase: it is the redb lookup key the scan's candidates
+            // must round-trip through. (A lowercased id made every
+            // mixed-case candidate vanish from its own graph.) Ids are
+            // validated strings — no control characters to sanitize.
+            out.write_all(id.as_bytes())?;
+            field_sep(&mut out)?;
+            write_column(&mut out, field_parts(node, "label"), "\x1e")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, field_parts(node, "name"), "\x1e")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, field_parts(node, "aliases"), "\x1e")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, field_parts(node, "alias"), "\x1e")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, field_parts(node, "path"), "\x1e")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, field_parts(node, "document_id"), "\x1e")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, field_parts(node, "revision_id"), "\x1e")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, identity_parts, " ")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, anchor_parts, " ")?;
+            field_sep(&mut out)?;
+            write_column(&mut out, searchable_parts, " ")?;
+            writeln!(out)?;
         }
         out.flush()?;
     }
@@ -693,13 +793,27 @@ pub fn for_each_identity_line(
 ) -> std::io::Result<u64> {
     use std::io::BufRead as _;
     let file = std::fs::File::open(nodes_identity_path(root))?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    // One reused buffer: the sidecar's largest line (a giant node's
+    // searchable text) is read into the same allocation on every pass
+    // instead of re-growing a fresh String per line.
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
     let mut count = 0u64;
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line?;
-        if line.is_empty() {
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            buf.pop();
+        }
+        if buf.is_empty() {
             continue;
         }
-        if let Some(record) = parse_identity_line(&line) {
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        if let Some(record) = parse_identity_line(line) {
             count += 1;
             visit(record);
         }

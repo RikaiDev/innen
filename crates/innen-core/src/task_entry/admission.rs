@@ -139,7 +139,9 @@ pub(super) fn literal_candidate_scores_scan(
                 df[i] += 1;
             }
         }
-        let id_lower = line.id.as_str();
+        // The sidecar carries the id in its ORIGINAL case (it is the redb
+        // key); matching lowercases it exactly as the replay path does.
+        let id_lower = line.id.to_lowercase();
         let label = line.label.as_str();
         let identity = line.identity.as_str();
         let path_like_label = label.contains("workspace:") || label.contains('/');
