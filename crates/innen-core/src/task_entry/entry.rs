@@ -38,37 +38,82 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         return Err("knowledge journal unavailable; supply --root <knowledge-base>".into());
     }
 
-    // The parsed journal events are cached against the journal's own state:
-    // the expensive read-and-parse runs only when the journal changes, and
-    // the materialize below keeps its own as_of semantics.
-    let events: Vec<Value> =
-        crate::session_retention::load_journal_events_cached(root).map_err(|e| e.to_string())?;
-
     let as_of = options.as_of.clone().unwrap_or_else(observed_utc_now);
-    let materialized = materialize(&events, Some(&as_of), options.include_expired);
 
-    // 2. Build in-RAM Tantivy index with CJK tokenizer
+    // 2. The query graph. The persistent derived index (`index.redb` + `fts/`,
+    //    built by `innen index rebuild`) serves the default path: replaying
+    //    the journal and rebuilding an in-RAM tantivy index cost every query
+    //    multi-second latency (145 s measured on the innen-wiki knowledge
+    //    base) for state that rarely changes between builds. Nodes are never
+    //    validity-filtered (so the stored snapshot matches any as_of), and
+    //    the stored edge rows filter per query with the same rule replay
+    //    applies. Missing or corrupt derived files fall back to the replay
+    //    path — the journal remains the source of truth, and `innen index
+    //    rebuild` restores the derived bytes.
+    let persistent = crate::index::query_graph_cached(root);
+    let legacy: Option<crate::graph::Materialized> = if persistent.is_some() {
+        None
+    } else {
+        // The parsed journal events are cached against the journal's own
+        // state: the expensive read-and-parse runs only when the journal
+        // changes, and the materialize keeps its own as_of semantics.
+        let events: Vec<Value> = crate::session_retention::load_journal_events_cached(root)
+            .map_err(|e| e.to_string())?;
+        Some(materialize(&events, Some(&as_of), options.include_expired))
+    };
+    // The per-query edge filter for the persistent path: one owned Vec,
+    // filtered by the same validity rule the replay path applies.
+    let persistent_edges: Vec<crate::graph::StoredEdge> = persistent
+        .as_ref()
+        .map(|pg| {
+            crate::graph::filter_edges(
+                pg.graph.edges.clone(),
+                Some(&as_of),
+                options.include_expired,
+            )
+        })
+        .unwrap_or_default();
+
+    let materialized: &crate::graph::Materialized = match (&persistent, &legacy) {
+        (Some(pg), _) => &pg.graph,
+        (None, Some(graph)) => graph,
+        (None, None) => unreachable!("one of the two query paths always supplies the graph"),
+    };
+    let edges: &Vec<crate::graph::StoredEdge> = match (&persistent, &legacy) {
+        (Some(_), _) => &persistent_edges,
+        (None, Some(_)) => &materialized.edges,
+        (None, None) => unreachable!("one of the two query paths always supplies the graph"),
+    };
+
+    // Tantivy over the query graph: the persistent on-disk index when it
+    // exists, otherwise the legacy in-RAM build with the CJK tokenizer.
     let index_schema = schema();
     let body_field = index_schema.get_field("body").expect("schema defines body");
     let id_field = index_schema.get_field("id").expect("schema defines id");
-    let index = Index::create_in_ram(index_schema);
-    ensure_tokenizer(&index);
-    {
-        let mut writer = index.writer(15_000_000).map_err(|e| e.to_string())?;
-        let mut ids: Vec<&String> = materialized.nodes.keys().collect();
-        ids.sort();
-        for id in ids {
-            let node = &materialized.nodes[id];
-            let text = node_searchable_text(node);
-            writer
-                .add_document(doc!(
-                    body_field => text,
-                    id_field => id.clone(),
-                ))
-                .map_err(|e| e.to_string())?;
+    let index: Index = match &persistent {
+        Some(pg) => pg.fts.clone(),
+        None => {
+            let ram = Index::create_in_ram(index_schema);
+            ensure_tokenizer(&ram);
+            {
+                let mut writer = ram.writer(15_000_000).map_err(|e| e.to_string())?;
+                let mut ids: Vec<&String> = materialized.nodes.keys().collect();
+                ids.sort();
+                for id in ids {
+                    let node = &materialized.nodes[id];
+                    let text = node_searchable_text(node);
+                    writer
+                        .add_document(doc!(
+                            body_field => text,
+                            id_field => id.clone(),
+                        ))
+                        .map_err(|e| e.to_string())?;
+                }
+                writer.commit().map_err(|e| e.to_string())?;
+            }
+            ram
         }
-        writer.commit().map_err(|e| e.to_string())?;
-    }
+    };
 
     let reader = index.reader().map_err(|e| e.to_string())?;
     let searcher = reader.searcher();
@@ -183,14 +228,9 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
 
     // 6. Bounded, typed relationship traversal from candidates
     let (linked_projects, connected_decisions, candidate_status_map, approved_candidates) =
-        traverse_candidates(&ranked_candidates, &materialized.nodes, &materialized.edges);
+        traverse_candidates(&ranked_candidates, &materialized.nodes, edges);
 
-    let focus = best_scored_focus(
-        &ranked_candidates,
-        &materialized.nodes,
-        &materialized.edges,
-        &terms,
-    );
+    let focus = best_scored_focus(&ranked_candidates, &materialized.nodes, edges, &terms);
     drop_accounted_terms(&mut unmatched_terms, &focus.constraints);
     // Per-term matches are weak evidence of ownership; claim only the
     // projects of the best-covered candidates.
@@ -314,7 +354,27 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         out["folded"] = json!(folded_ids);
     }
 
+    // Freshness report for the persistent path: the derived index may predate
+    // recent journal events (a rebuild is an explicit offline step). Silently
+    // serving stale results is not acceptable; silently rebuilding in the
+    // query's latency budget is the old disaster. The payload says where it
+    // stands and the agent decides.
+    if let Some(pg) = &persistent {
+        let current_len = journal_file.metadata().map(|m| m.len()).unwrap_or(0);
+        if current_len > pg.journal_len_at_build {
+            out["index_stale"] = json!({
+                "journal_bytes_ahead": current_len - pg.journal_len_at_build,
+                "hint": "run `innen index rebuild` to refresh the derived index",
+            });
+        }
+    }
+
     if is_evidence_view {
+        // The evidence view shows raw journal history (the source of truth),
+        // loaded on demand: a context query on the persistent path never
+        // pays for it, and the loader caches against the journal's state.
+        let events: Vec<Value> = crate::session_retention::load_journal_events_cached(root)
+            .map_err(|e| e.to_string())?;
         let items: Vec<Value> = selected
             .into_iter()
             .map(|(id, score, why)| {

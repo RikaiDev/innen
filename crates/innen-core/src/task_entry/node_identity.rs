@@ -20,70 +20,13 @@ pub(super) fn node_kind(node: &Value) -> String {
 
 /// Helper to concatenate all relevant metadata (label, aliases, summary, body, path)
 /// for indexing into Tantivy.
+///
+/// Delegates to [`crate::index::node_searchable_text`] — the single owner of
+/// the searchable-text contract. The copy that lived here drifted from the
+/// one `index::build` used (label+body only), so a node findable on the
+/// replay path was invisible through the persistent FTS index.
 pub fn node_searchable_text(node: &Value) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    let label = node_text(node, "label");
-    if !label.is_empty() {
-        parts.push(label);
-    }
-    let name = node_text(node, "name");
-    if !name.is_empty() {
-        parts.push(name);
-    }
-    let body = node_text(node, "body");
-    if !body.is_empty() {
-        parts.push(body);
-    }
-    // Exchange nodes carry the user's intent — the retrieval key for
-    // history lookup (v0.26.0).
-    let intent = node_text(node, "intent");
-    if !intent.is_empty() {
-        parts.push(intent);
-    }
-    if let Some(s) = node.get("summary").and_then(|v| v.as_str()) {
-        if !s.is_empty() {
-            parts.push(s);
-        }
-    }
-    if let Some(arr) = node.get("summary").and_then(|v| v.as_array()) {
-        for v in arr {
-            if let Some(s) = v.as_str() {
-                if !s.is_empty() {
-                    parts.push(s);
-                }
-            }
-        }
-    }
-    if let Some(s) = node.get("aliases").and_then(|v| v.as_str()) {
-        if !s.is_empty() {
-            parts.push(s);
-        }
-    }
-    if let Some(arr) = node.get("aliases").and_then(|v| v.as_array()) {
-        for v in arr {
-            if let Some(s) = v.as_str() {
-                if !s.is_empty() {
-                    parts.push(s);
-                }
-            }
-        }
-    }
-    if let Some(s) = node.get("alias").and_then(|v| v.as_str()) {
-        if !s.is_empty() {
-            parts.push(s);
-        }
-    }
-    let path = node_text(node, "path");
-    if !path.is_empty() {
-        parts.push(path);
-    }
-    for key in ["document_id", "revision_id"] {
-        let value = node_text(node, key);
-        if !value.is_empty() {
-            parts.push(value);
-        }
-    }
-    parts.join(" ")
+    crate::index::node_searchable_text(node)
 }
 
 /// Identity-bearing fields used to admit a task candidate. Body text is kept

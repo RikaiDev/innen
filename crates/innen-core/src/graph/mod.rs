@@ -16,6 +16,7 @@ mod materialize;
 mod requests;
 
 pub use adjacency::{validate, AdjacencyError, EdgeType, Endpoint, NodeType};
+pub(crate) use materialize::filter_edges;
 pub use materialize::{is_uri_shape, materialize, resolve_project_id, Materialized, StoredEdge};
 pub use requests::{
     check_node_provenance, validate_relate_request, validate_relate_request_strict,

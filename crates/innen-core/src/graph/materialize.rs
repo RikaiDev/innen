@@ -149,6 +149,32 @@ fn is_canonical_ts(s: &str) -> bool {
 /// `typ.parse().unwrap_or_else(|never| match never {})` is infallible by construction: [`EdgeType`] (like
 /// [`NodeType`](super::adjacency::NodeType)) maps unknown names to `Custom`
 /// instead of returning `Err`.
+/// The validity filter `materialize` applies when `include_expired` is
+/// false: keep edges with `valid_from <= cutoff` and (`valid_until` none or
+/// `cutoff <= valid_until`), both ends inclusive, where `cutoff` is `as_of`
+/// or now. Extracted so the persistent-index reader (crate::index) filters
+/// its stored rows with the SAME rule the replay path uses — one owner, no
+/// drift between the two query paths.
+pub(crate) fn filter_edges(
+    mut edges: Vec<StoredEdge>,
+    as_of: Option<&str>,
+    include_expired: bool,
+) -> Vec<StoredEdge> {
+    if include_expired {
+        return edges;
+    }
+    let cutoff = as_of
+        .map(str::to_string)
+        .unwrap_or_else(crate::journal::observed_utc_now);
+    edges.retain(|e| {
+        e.valid_from.as_str() <= cutoff.as_str()
+            && e.valid_until
+                .as_ref()
+                .is_none_or(|u| cutoff.as_str() <= u.as_str())
+    });
+    edges
+}
+
 pub fn materialize(
     events: &[serde_json::Value],
     as_of: Option<&str>,
@@ -279,17 +305,7 @@ pub fn materialize(
             _ => {}
         }
     }
-    if !include_expired {
-        let cutoff = as_of
-            .map(str::to_string)
-            .unwrap_or_else(crate::journal::observed_utc_now);
-        edges.retain(|e| {
-            e.valid_from.as_str() <= cutoff.as_str()
-                && e.valid_until
-                    .as_ref()
-                    .is_none_or(|u| cutoff.as_str() <= u.as_str())
-        });
-    }
+    let edges = filter_edges(edges, as_of, include_expired);
     Materialized { nodes, edges }
 }
 
