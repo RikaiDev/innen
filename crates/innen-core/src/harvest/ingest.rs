@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::credentials::credential_preview;
+use serde_json::Value;
 
 use super::report::{IngestReport, Skipped};
 use super::scan::{advance, event_for_file, unconsumed};
@@ -66,4 +67,109 @@ pub fn run(root: &Path, config: &Config) -> IngestReport {
         let _ = crate::tap::store_cursor(root, TAP_ID, &cursor);
     }
     IngestReport { added, skipped }
+}
+
+/// The report of one slim pass: how many Artifact nodes were re-journaled
+/// with capped bodies, and the payload bytes before and after.
+#[derive(Debug, serde::Serialize)]
+pub struct SlimReport {
+    pub slimmed: u64,
+    pub payload_bytes_before: u64,
+    pub payload_bytes_after: u64,
+}
+
+/// Re-journal capped bodies for Artifact nodes whose journaled body exceeds
+/// [`super::scan::BODY_CAP_CHARS`]. The journal is append-only: the slim
+/// upserts ride the same last-write-wins fold the graph already applies, so
+/// the derived index slims on the next `innen index rebuild` while history
+/// keeps the fat originals. Idempotent — an already-capped body is skipped.
+pub fn slim_artifact_bodies(root: &Path) -> Result<SlimReport, String> {
+    let journal = crate::journal::Journal::open(root).map_err(|e| e.to_string())?;
+    let entries = journal.read_all().map_err(|e| e.to_string())?;
+    let artifact_type = crate::graph::NodeType::Artifact.to_string();
+    let mut report = SlimReport {
+        slimmed: 0,
+        payload_bytes_before: 0,
+        payload_bytes_after: 0,
+    };
+    // Last upsert per id: the graph folds the same way, so a slim pass sees
+    // exactly the nodes a query would — and an already-capped node is
+    // naturally skipped, making the pass idempotent.
+    let mut latest: std::collections::BTreeMap<String, &Value> = std::collections::BTreeMap::new();
+    for entry in &entries {
+        if entry.op != "node.upsert" {
+            continue;
+        }
+        if entry.payload.get("type").and_then(Value::as_str) != Some(artifact_type.as_str()) {
+            continue;
+        }
+        let Some(id) = entry.payload.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        latest.insert(id.to_string(), &entry.payload);
+    }
+    for (id, payload) in latest {
+        let Some(body) = payload.get("body").and_then(Value::as_str) else {
+            continue;
+        };
+        if body.chars().count() <= super::scan::BODY_CAP_CHARS {
+            continue;
+        }
+        let (head, _) = super::scan::capped_body(body);
+        let mut slim = payload.clone();
+        slim["body"] = serde_json::Value::String(head);
+        slim["body_truncated"] = serde_json::Value::Bool(true);
+        report.payload_bytes_before += payload.to_string().len() as u64;
+        report.payload_bytes_after += slim.to_string().len() as u64;
+        report.slimmed += 1;
+        journal
+            .append("node.upsert", &slim)
+            .map_err(|e| format!("append slim upsert for {id}: {e}"))?;
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod slim_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn slim_caps_fat_artifact_bodies_is_idempotent_and_spares_small_nodes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = crate::journal::Journal::open(dir.path()).expect("journal");
+        journal
+            .append(
+                "node.upsert",
+                &json!({
+                    "id": "source:abc", "type": "Artifact", "label": "big.txt",
+                    "body": "x".repeat(10_000), "path": "00-inbox/big.txt"
+                }),
+            )
+            .expect("append fat");
+        journal
+            .append(
+                "node.upsert",
+                &json!({"id": "source:small", "type": "Artifact", "label": "small.txt", "body": "tiny"}),
+            )
+            .expect("append small");
+
+        let report = slim_artifact_bodies(dir.path()).expect("slim");
+        assert_eq!(report.slimmed, 1, "only the fat artifact: {report:?}");
+
+        let events = journal.read_all().expect("reread");
+        let last_fat = events
+            .iter()
+            .rev()
+            .find(|e| e.payload.get("id").and_then(Value::as_str) == Some("source:abc"))
+            .expect("slim upsert appended");
+        assert_eq!(last_fat.payload["body_truncated"], json!(true));
+        assert!(
+            last_fat.payload["body"].as_str().unwrap().chars().count()
+                <= super::super::scan::BODY_CAP_CHARS
+        );
+
+        let second = slim_artifact_bodies(dir.path()).expect("second pass");
+        assert_eq!(second.slimmed, 0, "already-capped bodies are skipped");
+    }
 }

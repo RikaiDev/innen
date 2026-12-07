@@ -112,13 +112,31 @@ fn source_id(rel: &str) -> String {
     format!("source:{}", sha8(rel))
 }
 
+/// The body cap for journaled Artifact nodes. The full text lives at the
+/// file `provenance.path` points to; the node carries the head for
+/// findability. Uncapped, one 195 MB harvest file made its node 45% of the
+/// whole knowledge graph's mass and ground every query-side materialization
+/// to a halt (measured 2026-12-07).
+pub const BODY_CAP_CHARS: usize = 2048;
+
+/// The capped body and whether it was cut.
+pub(super) fn capped_body(text: &str) -> (String, bool) {
+    if text.chars().count() <= BODY_CAP_CHARS {
+        (text.to_string(), false)
+    } else {
+        (text.chars().take(BODY_CAP_CHARS).collect(), true)
+    }
+}
+
 pub(super) fn event_for_file(rel: &str, bytes: &[u8], text: &str) -> Event {
     let sha = crate::ids::sha256_hex(bytes);
+    let (body, truncated) = capped_body(text);
     let payload = serde_json::json!({
         "id": source_id(rel),
         "type": crate::graph::NodeType::Artifact.to_string(),
         "label": rel,
-        "body": text,
+        "body": body,
+        "body_truncated": truncated,
         "provenance": {
             "path": rel,
             "bytes": bytes.len() as u64,

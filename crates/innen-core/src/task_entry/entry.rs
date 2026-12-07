@@ -204,10 +204,10 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
                 continue;
             };
             let admitted = if entity_terms.is_empty() {
-                has_all_search_terms(&node, &identity_terms)
+                has_all_search_terms(node, &identity_terms)
             } else {
-                has_entity_anchor(&node, &entity_terms)
-                    || has_all_search_terms(&node, &identity_terms)
+                has_entity_anchor(node, &entity_terms)
+                    || has_all_search_terms(node, &identity_terms)
             };
             if admitted {
                 candidate_scores.insert(id.clone(), (*fts_score, "fts_identity_match".to_string()));

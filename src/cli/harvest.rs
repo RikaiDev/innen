@@ -18,6 +18,11 @@ pub(super) struct HarvestArgs {
     /// Inspect one native session for final-answer document links, including moved-file candidates.
     #[arg(long)]
     pub(super) session: Option<String>,
+    /// Re-journal capped bodies for Artifact nodes whose journaled body
+    /// exceeds the cap (the journal stays append-only; the derived index
+    /// slims on the next `innen index rebuild`).
+    #[arg(long)]
+    pub(super) slim_bodies: bool,
 }
 
 use super::util::{escape_tsv_field, is_human};
@@ -97,6 +102,28 @@ pub(super) fn cmd_harvest(
     args: &HarvestArgs,
     cli: &CliOverrides,
 ) -> i32 {
+    if args.slim_bodies {
+        return match innen_core::harvest::ingest::slim_artifact_bodies(root) {
+            Ok(report) => {
+                if is_human(format) {
+                    println!(
+                        "slimmed\t{}\tpayload_before\t{}\tpayload_after\t{}",
+                        report.slimmed, report.payload_bytes_before, report.payload_bytes_after
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("slim report serializes")
+                    );
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        };
+    }
     if let Some(session) = &args.session {
         if args.source == "auto" {
             eprintln!("error: --session requires a concrete --source");
