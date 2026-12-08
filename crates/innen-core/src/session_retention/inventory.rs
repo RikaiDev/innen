@@ -54,40 +54,26 @@ pub fn summarize_inventory(assessments: &[Assessment]) -> InventorySummary {
         by_source: BTreeMap::new(),
         blocker_codes: BTreeMap::new(),
     };
-    // Byte attribution by DISTINCT store path: sources whose sessions share
-    // one database file (kilo's kilo.db, antigravity's summaries db) had
-    // that file's size attributed to EVERY session - 117 kilo sessions
-    // reported 281 GB for a 4 GB store. The per-assessment source_bytes
-    // stays the real file size (the purge-time integrity check depends on
-    // it); the summary counts each store file once.
-    let mut seen_store_paths: BTreeMap<String, std::collections::BTreeSet<PathBuf>> =
-        BTreeMap::new();
+    // Byte attribution sums each session's OWN bundle bytes. For
+    // shared-database stores (kilo) the bundle is the session's expanded
+    // export — the store compresses it on disk, so the sum measures the
+    // LOGICAL content mass the archive must compress, which is the number
+    // the compression contract is about. (An earlier dedup-by-path here
+    // broke per-session stores: opencode's honest per-session bytes were
+    // collapsed to a single entry.)
     for assessment in assessments {
         let source = summary
             .by_source
             .entry(assessment.source.clone())
             .or_default();
         source.total += 1;
-        let store_path = assessment
-            .targets
-            .first()
-            .cloned()
-            .unwrap_or_else(|| format!("session:{}", assessment.session_id).into());
-        let first_seen = seen_store_paths
-            .entry(assessment.source.clone())
-            .or_default()
-            .insert(store_path.clone());
-        if first_seen {
-            source.bytes = source.bytes.saturating_add(assessment.source_bytes);
-        }
+        source.bytes = source.bytes.saturating_add(assessment.source_bytes);
         if assessment.eligible {
             source.eligible += 1;
             summary.eligible += 1;
-            if first_seen {
-                summary.eligible_bytes = summary
-                    .eligible_bytes
-                    .saturating_add(assessment.source_bytes);
-            }
+            summary.eligible_bytes = summary
+                .eligible_bytes
+                .saturating_add(assessment.source_bytes);
         }
         if assessment.in_progress {
             summary.in_progress += 1;
