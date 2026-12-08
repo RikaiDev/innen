@@ -213,6 +213,48 @@ pub(super) fn compact_and_attest(
             "warnings": warnings,
         }),
     )?;
+    // The recall bridge, at compaction time: one exchange node per user
+    // intent (verbatim) plus the assistant conclusion and the page pointer,
+    // so an agent's question hits the intent directly instead of hunting
+    // through the L1 page. Best effort — a failed exchange journal never
+    // fails the compaction; the backfill fills the gap.
+    {
+        let exchange_records: Vec<(i64, String, String)> = layered
+            .records
+            .iter()
+            .map(|record| {
+                (
+                    record.line as i64,
+                    record
+                        .event
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    record
+                        .event
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        let mut exchange_append = |op: &str, payload: &Value| {
+            append(op, payload.clone())
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        if let Err(error) = crate::harvest::exchanges::journal_exchanges(
+            &mut exchange_append,
+            source,
+            &candidate.id,
+            &exchange_records,
+            &relative.to_string_lossy(),
+        ) {
+            eprintln!("warning: exchange journaling for {}: {error}", candidate.id);
+        }
+    }
     append(
         "edge.assert",
         json!({"from": node_id, "type": "DERIVED_FROM", "to": conversation_id}),

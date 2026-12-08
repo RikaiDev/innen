@@ -23,6 +23,11 @@ pub(super) struct HarvestArgs {
     /// slims on the next `innen index rebuild`).
     #[arg(long)]
     pub(super) slim_bodies: bool,
+    /// Journal one exchange node per user intent from the compact pages:
+    /// the recall bridge from an agent's question to the archived
+    /// conversation (intent verbatim + conclusion + page pointer).
+    #[arg(long)]
+    pub(super) backfill_exchanges: bool,
 }
 
 use super::util::{escape_tsv_field, is_human};
@@ -102,6 +107,31 @@ pub(super) fn cmd_harvest(
     args: &HarvestArgs,
     cli: &CliOverrides,
 ) -> i32 {
+    if args.backfill_exchanges {
+        return match innen_core::harvest::exchanges::backfill(root) {
+            Ok(report) => {
+                if is_human(format) {
+                    println!(
+                        "sessions\t{}\nexchanges\t{}\nedges\t{}\nskipped_pages\t{}",
+                        report.sessions_scanned,
+                        report.exchanges_journaled,
+                        report.edges_journaled,
+                        report.skipped_pages
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("exchange report serializes")
+                    );
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        };
+    }
     if args.slim_bodies {
         return match innen_core::harvest::ingest::slim_artifact_bodies(root) {
             Ok(report) => {

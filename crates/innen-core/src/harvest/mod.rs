@@ -48,6 +48,7 @@
 //!   `check_ingest_agree_on_clean_files`); reconciling the edge cases
 //!   needs a report-shape decision first.
 
+pub mod exchanges;
 pub mod ingest;
 mod report;
 mod scan;
