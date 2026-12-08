@@ -31,6 +31,7 @@ pub struct ExchangeReport {
     pub exchanges_journaled: u64,
     pub edges_journaled: u64,
     pub skipped_pages: u64,
+    pub noise_neutralized: u64,
 }
 
 struct Exchange {
@@ -40,6 +41,47 @@ struct Exchange {
     line_start: i64,
     line_end: i64,
     records: usize,
+}
+
+/// Harness/system boilerplate that lands in the transcript as a "user"
+/// record but is not a human intent. Journaling these as exchange nodes
+/// polluted the recall index (measured: 8 of 16 recall failures were such
+/// records - local-command caveats, codex internal context, subagent
+/// system prompts, background-task notifications, bare continuation
+/// commands).
+fn is_noise_intent(content: &str) -> bool {
+    let trimmed = content.trim();
+    let lower_prefix = trimmed.get(..80).unwrap_or(trimmed).to_lowercase();
+    const HARNESS_TAGS: [&str; 6] = [
+        "<local-command-caveat>",
+        "<codex_internal_context",
+        "<background-task-finished>",
+        "<system-reminder>",
+        "<task-notification>",
+        "<user-memory-input>",
+    ];
+    if HARNESS_TAGS.iter().any(|tag| lower_prefix.starts_with(tag)) {
+        return true;
+    }
+    // Subagent/system prompts open with an identity assignment.
+    if lower_prefix.starts_with("you are a ") || lower_prefix.starts_with("you are an ") {
+        return true;
+    }
+    // Bare continuation commands: no recallable content.
+    let bare = trimmed.to_lowercase();
+    matches!(
+        bare.as_str(),
+        "go on"
+            | "繼續"
+            | "continue"
+            | "keep going"
+            | "next"
+            | "ok"
+            | "ok continue"
+            | "繼續吧"
+            | "請繼續"
+            | "continue if you have next steps, or stop"
+    )
 }
 
 fn cap(s: &str, cap: usize) -> String {
@@ -59,6 +101,11 @@ fn exchanges_from_records(records: Vec<(i64, String, String)>) -> Vec<Exchange> 
     let mut exchanges: Vec<Exchange> = Vec::new();
     for (line, role, content) in ordered {
         if role == "user" {
+            if is_noise_intent(&content) {
+                // A harness record is a boundary, not an intent: it closes
+                // the current exchange and swallows its own answer.
+                continue;
+            }
             if let Some(open) = exchanges.last_mut() {
                 if open.intent.is_empty() {
                     exchanges.pop(); // never opened with an intent: drop
@@ -187,6 +234,7 @@ pub fn backfill(root: &Path) -> Result<ExchangeReport, String> {
         exchanges_journaled: 0,
         edges_journaled: 0,
         skipped_pages: 0,
+        noise_neutralized: 0,
     };
     let Some(source_dirs) = std::fs::read_dir(&compact_root).ok().map(|entries| {
         entries
@@ -245,6 +293,39 @@ pub fn backfill(root: &Path) -> Result<ExchangeReport, String> {
             report.exchanges_journaled += nodes;
             report.edges_journaled += edges;
         }
+    }
+    // Existing noise exchange nodes: neutralized in place — the label
+    // becomes [noise] and the searchable fields empty, so they leave the
+    // retrieval space while the journal keeps the record.
+    let entries = journal.read_all().map_err(|e| e.to_string())?;
+    for entry in &entries {
+        if entry.op != "node.upsert" {
+            continue;
+        }
+        let payload = &entry.payload;
+        if payload.get("type").and_then(Value::as_str) != Some("exchange") {
+            continue;
+        }
+        let Some(intent) = payload.get("intent").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_noise_intent(intent) {
+            continue;
+        }
+        let Some(id) = payload.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if payload.get("label").and_then(Value::as_str) == Some("[noise]") {
+            continue; // already neutralized
+        }
+        let mut marked = payload.clone();
+        marked["label"] = json!("[noise]");
+        marked["intent"] = json!("");
+        marked["body"] = json!("");
+        journal
+            .append("node.upsert", &marked)
+            .map_err(|e| format!("append noise marker for {id}: {e}"))?;
+        report.noise_neutralized += 1;
     }
     Ok(report)
 }
