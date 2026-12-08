@@ -25,6 +25,7 @@ const INTENT_CAP_CHARS: usize = 2000;
 const RESPONSE_CAP_CHARS: usize = 1500;
 const LABEL_CAP_CHARS: usize = 80;
 
+#[derive(Debug, serde::Serialize)]
 pub struct ExchangeReport {
     pub sessions_scanned: u64,
     pub exchanges_journaled: u64,
