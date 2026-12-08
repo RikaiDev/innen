@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.27.1] - 2026-12-08
+
+### Added
+
+- **Exchange nodes — the recall bridge from an agent's question to the
+  archived conversation.** Measured before: an agent querying the REAL
+  intent of an archived session got 1/7 term matches on unrelated nodes —
+  the session was unrecallable by what the agent remembers about it. Now:
+  one exchange node per user intent (intent verbatim as the indexed
+  retrieval key, the assistant conclusion, a pointer to the L1 page), and
+  the query hits the intent directly — measured 0.38 s, with the full
+  question surfaced as the candidate label.
+- The sweep journals exchanges at compaction time (new sessions get their
+  recall bridge immediately); `innen harvest --backfill-exchanges` is the
+  one-time backfill for existing pages (25,814 exchanges across 4,498
+  sessions on the production knowledge base, 255 s).
+- 98-99% of the archive mass (assistant spam, pasted payloads) stays out
+  of the nodes: intents cap at 2,000 chars, conclusions at 1,500.
+
+### Fixed
+
+- ExchangeReport serializes for the CLI JSON view.
+
 ## [0.27.0] - 2026-12-08
 
 The query-latency acceptance, measured: **145 s → 0.26 s** per query on
