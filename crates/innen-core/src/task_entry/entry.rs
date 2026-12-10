@@ -16,8 +16,7 @@ use crate::index::{ensure_tokenizer, schema};
 use crate::journal::observed_utc_now;
 
 use super::admission::{
-    has_all_search_terms, has_entity_anchor, literal_candidate_scores_map,
-    literal_candidate_scores_scan,
+    has_entity_anchor, literal_candidate_scores_map, literal_candidate_scores_scan,
 };
 use super::budget::fit_to_budget;
 use super::compress::{
@@ -154,14 +153,74 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     let mut fts_scores: BTreeMap<String, f64> = BTreeMap::new();
 
     if !options.q.trim().is_empty() {
-        let parser = QueryParser::for_index(&index, vec![body_field]);
+        let mut parser = QueryParser::for_index(&index, vec![body_field]);
+        // Conjunction by default: every query term must match the document's
+        // TOKENS (the jieba segmentation), not its raw bytes. This is what
+        // makes an agent's paraphrase recallable - '白畫面' vs the archived
+        // '畫面變全白' share their tokens even though the substring gate
+        // rejected the rewording.
+        parser.set_conjunction_by_default();
         let sanitized = sanitize_for_tantivy(&options.q);
         let query_text = if !terms.is_empty() {
             terms.join(" ")
         } else {
             sanitized
         };
+        // Tokenize the query with the index's own analyzer BEFORE parsing:
+        // jieba splits a CJK term into words (白畫面 → 白 + 畫面), and the
+        // tokens are searched as separate conjunctive terms. Fed to the
+        // parser whole, a multi-word CJK term becomes a PHRASE query that
+        // demands the words adjacent - the paraphrase (畫面變全白) fails it
+        // even though every word is present. Word-level conjunction is the
+        // paraphrase tolerance.
+        let mut tokenizer = index
+            .tokenizer_for_field(body_field)
+            .map_err(|e| e.to_string())?;
+        let mut query_tokens: Vec<String> = Vec::new();
+        {
+            let mut token_stream = tokenizer.token_stream(&query_text);
+            while token_stream.advance() {
+                let text = token_stream.token().text.clone();
+                if !text.trim().is_empty() {
+                    query_tokens.push(text);
+                }
+            }
+        }
+        // CJK tokens jieba does not know stay whole (白畫面), and as a
+        // phrase they demand the words ADJACENT - the archived rewording
+        // (畫面變全白) shares the window 畫面 but not the adjacency. Each
+        // multi-char CJK token expands to an OR group over its 2-char
+        // windows: the group matches when ANY window appears, the groups
+        // AND together (conjunction default). The embedder is the
+        // concept-level answer beyond this; this keeps the surface-form
+        // recall working without one.
+        let mut query_parts: Vec<String> = Vec::new();
+        for token in &query_tokens {
+            let cjk = token
+                .chars()
+                .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+                .count();
+            if cjk >= 2 && token.chars().count() >= 3 {
+                let chars: Vec<char> = token.chars().collect();
+                let mut alternatives: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                alternatives.insert(token.clone());
+                for window in chars.windows(2) {
+                    alternatives.insert(window.iter().collect::<String>());
+                }
+                query_parts.push(format!(
+                    "({})",
+                    alternatives.into_iter().collect::<Vec<_>>().join(" OR ")
+                ));
+            } else {
+                query_parts.push(token.clone());
+            }
+        }
+        let query_text = query_parts.join(" ");
 
+        if std::env::var("INNEN_TIMING").is_ok() {
+            eprintln!("timing: fts query_text = {query_text:?}");
+        }
         if let Ok(parsed) = timed("fts parse", || parser.parse_query(&query_text)) {
             if let Ok(top) = timed("fts search", || {
                 searcher.search(&parsed, &TopDocs::with_limit(100).order_by_score())
@@ -203,12 +262,11 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
             let Some(node) = hit_nodes.get(id) else {
                 continue;
             };
-            let admitted = if entity_terms.is_empty() {
-                has_all_search_terms(node, &identity_terms)
-            } else {
-                has_entity_anchor(node, &entity_terms)
-                    || has_all_search_terms(node, &identity_terms)
-            };
+            // The AND-token search already required every query term to
+            // match this document's tokens - a paraphrase-tolerant form of
+            // the old all-terms substring gate (which rejected rewordings).
+            // The named-entity anchor still guards cross-entity pollution.
+            let admitted = entity_terms.is_empty() || has_entity_anchor(node, &entity_terms);
             if admitted {
                 candidate_scores.insert(id.clone(), (*fts_score, "fts_identity_match".to_string()));
             }
