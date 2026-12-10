@@ -186,37 +186,13 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
                 }
             }
         }
-        // CJK tokens jieba does not know stay whole (白畫面), and as a
-        // phrase they demand the words ADJACENT - the archived rewording
-        // (畫面變全白) shares the window 畫面 but not the adjacency. Each
-        // multi-char CJK token expands to an OR group over its 2-char
-        // windows: the group matches when ANY window appears, the groups
-        // AND together (conjunction default). The embedder is the
-        // concept-level answer beyond this; this keeps the surface-form
-        // recall working without one.
-        let mut query_parts: Vec<String> = Vec::new();
-        for token in &query_tokens {
-            let cjk = token
-                .chars()
-                .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
-                .count();
-            if cjk >= 2 && token.chars().count() >= 3 {
-                let chars: Vec<char> = token.chars().collect();
-                let mut alternatives: std::collections::BTreeSet<String> =
-                    std::collections::BTreeSet::new();
-                alternatives.insert(token.clone());
-                for window in chars.windows(2) {
-                    alternatives.insert(window.iter().collect::<String>());
-                }
-                query_parts.push(format!(
-                    "({})",
-                    alternatives.into_iter().collect::<Vec<_>>().join(" OR ")
-                ));
-            } else {
-                query_parts.push(token.clone());
-            }
-        }
-        let query_text = query_parts.join(" ");
+        // CJK compounds jieba does not know (白畫面) stay whole and miss a
+        // rewording (畫面變全白) — an OR-of-bigrams query expansion fixed
+        // that recall (+6pt @5) but made the query a 21-84 s disjunction
+        // (measured over 50 intents). The concept-level fix is the
+        // local-ONNX embedder (JEV line), not bigger query trees; the
+        // word-order paraphrases the tokenizer DOES split remain recallable
+        // through the conjunction below.
 
         if std::env::var("INNEN_TIMING").is_ok() {
             eprintln!("timing: fts query_text = {query_text:?}");
