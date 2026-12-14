@@ -1,5 +1,71 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **The sweep is time-sliced.** `innen ingest` now takes `--budget N`
+  (default 40; `0` means all). Each invocation processes at most N sessions,
+  records the finished ids in `.innen/sweep-progress.json` atomically, and the
+  next invocation resumes past them. A background sweep no longer monopolises
+  the machine for a whole batch; bounded slices stay under thermal and I/O
+  limits while other work runs. The receipt reports `sliced` and `remaining`.
+- **Coexistence under concurrent heavy work.** The sweep's OS-level contract
+  (Darwin background class via `taskpolicy -b`, backoff on rising memory
+  pressure or swap growth) had been weakened by the parallel rewrite: workers
+  checked pressure only every 16 sessions and never verified the demotion.
+  Pressure is now checked before every session with one cached kernel reading
+  per two seconds shared by all workers, and the demotion result is recorded
+  in the receipt. A background sweep needs no exclusive machine.
+
+### Fixed
+
+- **The background-class demotion never ran: `taskpolicy` was hardcoded to
+  `/usr/bin/taskpolicy`, but macOS ships it at `/usr/sbin/taskpolicy`.** Every
+  prior sweep ran at full priority (measured 2026-12-15: 15 minutes at
+  672 MB/s starving the opencode server). The demotion now tries both paths
+  plus PATH, a unit test calls the real tool, and when no path works the
+  sweep imposes a userspace 50 ms per-session duty cycle instead.
+- **Inventory reuses attested hashes instead of re-reading every native
+  session.** Each sweep hashed all 5,214 native bundles to compute
+  `source_sha256` — the last I/O wall after the journal and process fixes.
+  Receipts now carry a `source_fingerprint` (size + newest mtime); a match
+  reuses the recorded hash without touching file contents, and legacy receipts
+  are reused when the bundle's size matches and its mtime predates the
+  attestation. Changed bundles are still hashed normally.
+- **Database access is in-process; no per-query `sqlite3` process.** The sweep's
+  classification, liveness and delete paths spawned one CLI process per query
+  (>16,000 per sweep, each reopening a large database): 750 MB/s, 27k tps and
+  uninterruptible disk wait for a sweep that mostly re-read pages. They now use
+  rusqlite connections cached per worker thread, with the CLI `-json` row shape
+  preserved. Mutations keep the WAL retry/backoff contract.
+- **Retention sweep is parallel and reads the journal once.** Each
+  `compact_and_attest`/`purge_candidate` previously reopened `Journal`, whose
+  quarantine scan re-read the whole 1.3 GB journal per session (~700 GB of
+  redundant reads per sweep). The sweep now owns one journal handle, runs
+  independent sessions in parallel on `std::thread::scope` workers (depth
+  groups stay ordered so a parent purge cannot cascade into an un-purged
+  child), and takes back the appended journal events from compaction so the
+  purge assessment needs no journal re-read.
+- **Retention sweep triages by value (80/20, owner contract 2026-12-14).**
+  Dispatch/worker runs — mcode local-runtime PTC single-turn invocations, and
+  shared-store sessions with no parent and at most five messages (95% of the
+  production opencode store, measured) — are bulk-purged under one aggregate
+  journal record (`retention.aggregate_purge`: ids, bytes, provenance),
+  never individually compacted. A full sweep of the production knowledge
+  base went from 4,794 compactable sessions to 533 substantive ones
+  (measured 2026-12-14).
+
+### Fixed
+
+- **mcode liveness reads the transcript mtime.** The
+  `local_runtime_sessions.updated_at_ms` row lags the transcript: the runtime
+  appends messages without bumping the row, so a four-day-stale row described
+  a session written today, and the 2026-12-14 sweep purged live sessions on
+  exactly that lag. The per-session transcript mtime is now checked before
+  any idle verdict (mcode only — shared-database stores have store-wide file
+  mtimes, which would mark every session live).
+
 ## [0.27.1] - 2026-12-08
 
 ### Added

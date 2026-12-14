@@ -21,11 +21,12 @@ pub(super) fn inventory_of(
     candidates: &[Candidate],
 ) -> Result<Vec<Assessment>, Error> {
     let graph = load_graph(root)?;
+    let hash_index = build_hash_index(&graph);
     candidates
         .iter()
         .map(|candidate| {
             Ok(
-                assess_candidate_with_graph(&graph, candidate).unwrap_or_else(|error| Assessment {
+                assess_candidate_with_graph(&graph, candidate, &hash_index).unwrap_or_else(|error| Assessment {
                     session_id: candidate.id.clone(),
                     source: candidate.source.as_str().into(),
                     modified: candidate.modified.clone(),

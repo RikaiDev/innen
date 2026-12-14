@@ -199,6 +199,26 @@ pub(super) fn hash_file(path: &Path) -> Result<(String, u64), Error> {
     hash_reader(file, path)
 }
 
+/// Cheap identity of a native bundle: total size and newest mtime, both from
+/// metadata only. An attestation carrying this fingerprint lets the next
+/// inventory reuse its sha256 without re-reading every native file.
+pub(super) fn source_fingerprint(targets: &[PathBuf]) -> Option<String> {
+    let mut bytes = 0u64;
+    let mut newest = 0i128;
+    for path in targets {
+        let metadata = fs::metadata(path).ok()?;
+        bytes += metadata.len();
+        let modified = metadata.modified().ok()?;
+        newest = newest.max(
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos() as i128,
+        );
+    }
+    Some(format!("{bytes}:{newest}"))
+}
+
 fn hash_reader(mut reader: impl Read, path: &Path) -> Result<(String, u64), Error> {
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;

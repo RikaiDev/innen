@@ -38,6 +38,7 @@ pub(super) fn cmd_ingest(
     format: &str,
     cli: &CliOverrides,
     dry_run: bool,
+    budget: usize,
 ) -> i32 {
     // Thin call: appends + watermark advance live in
     // innen-core::harvest::ingest::run. Credential hits are reported, never
@@ -72,7 +73,8 @@ pub(super) fn cmd_ingest(
     // due for the evidence-gated sweep right away. The compact transcript
     // plus knowledge nodes preserve what a raw conversation meant, which is
     // why nothing but the in-progress sessions stays behind.
-    let sweep_receipt = innen_core::session_retention::sweep(root, None, None, !dry_run)
+    let budget = (budget > 0).then_some(budget);
+    let sweep_receipt = innen_core::session_retention::sweep(root, None, None, !dry_run, budget)
         .map_err(|error| error.to_string());
     match sweep_receipt {
         Ok(receipt) => {

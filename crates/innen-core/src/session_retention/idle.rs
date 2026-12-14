@@ -38,21 +38,51 @@ const RAPID_SWAP_GROWTH_MB: u64 = 512;
 /// tell pressure that ROSE from pressure that has been sitting at the same
 /// level for hours.
 static LAST_OBSERVATION: Mutex<Option<(Option<u32>, Option<u64>)>> = Mutex::new(None);
+/// Most recent kernel reading; shared by every worker so a burst of
+/// sessions costs one sysctl call per QUANTUM, not one per session.
+static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Demote this process to spare-capacity priority: the macOS background class
 /// (lowest CPU and disk-I/O scheduling) via `taskpolicy`, lowest CPU nice on
 /// Linux via `renice`. Best effort — a failed demotion still leaves the
 /// pressure backoff below active, and the sweep must always finish.
-pub(super) fn demote_self() {
+pub(super) fn demote_self() -> bool {
     let pid = std::process::id().to_string();
     #[cfg(target_os = "macos")]
-    let _ = Command::new("/usr/bin/taskpolicy")
-        .args(["-b", "-p", &pid])
-        .status();
+    let ok = [
+        "/usr/sbin/taskpolicy",
+        "/usr/bin/taskpolicy",
+        "taskpolicy",
+    ]
+    .iter()
+    .any(|program| {
+        Command::new(program)
+            .args(["-b", "-p", &pid])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    });
     #[cfg(target_os = "linux")]
-    let _ = Command::new("renice")
+    let ok = Command::new("renice")
         .args(["-n", "19", "-p", &pid])
-        .status();
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let ok = false;
+    if !ok {
+        eprintln!("warning: background-class demotion failed; sweep will back off on pressure");
+    }
+    ok
+}
+
+/// If the OS cannot demote us, impose a userspace duty cycle instead: every
+/// session this yields briefly so interactive work keeps its share even when
+/// the background-class syscall is unavailable. The sweep still finishes.
+pub(super) fn cooperative_yield(demoted: bool) {
+    if !demoted {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Yield to the host before the next session. The pause decision is made once
@@ -84,6 +114,22 @@ pub(super) fn yield_to_pressure() {
 /// Read the host once, decide the pause from the ruling's criteria against
 /// the previous observation, and record the observation for the next call.
 fn observe_and_decide() -> Option<(Duration, Option<u32>)> {
+    // A fresh kernel read at most once per QUANTUM: under a multi-worker
+    // sweep the alternative was thousands of sysctl processes competing
+    // with the very programs the ruling protects.
+    if let Ok(mut last) = LAST_CHECK.lock() {
+        if last.is_some_and(|when| when.elapsed() < QUANTUM) {
+            return None;
+        }
+        *last = Some(Instant::now());
+    }
+    // Thermal warning is the third pause criterion: a hot machine is a
+    // shared resource being exhausted, and a background sweep must yield
+    // before it makes other work slower (measured 2026-12-15: the operator
+    // saw temperatures climb while the sweep kept reading).
+    if host_thermal_warning() {
+        return Some((PRESSURE_BACKOFF, None));
+    }
     let level = host_pressure_level();
     let swap_mb = host_swap_used_mb();
     let previous = LAST_OBSERVATION
@@ -121,6 +167,25 @@ fn backoff_cap_for(
     } else {
         None
     }
+}
+
+/// A thermal/performance warning reported by the OS. Parsed out so the
+/// decision is testable without a hot machine.
+fn thermal_warning_from_pmset(text: &str) -> bool {
+    !text.contains("No thermal warning level has been recorded")
+        || !text.contains("No performance warning level has been recorded")
+}
+
+fn host_thermal_warning() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = Command::new("/usr/bin/pmset").args(["-g", "therm"]).output() else {
+            return false;
+        };
+        thermal_warning_from_pmset(&String::from_utf8_lossy(&output.stdout))
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// Swap currently in use, in MB, for the ruling's rapid-growth criterion.
@@ -201,6 +266,24 @@ fn host_pressure_level() -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+
+    /// macOS keeps `taskpolicy` in /usr/sbin, not /usr/bin — a hardcoded
+    /// wrong path silently disabled the whole background-class contract
+    /// (measured 2026-12-15: a sweep ran 15 minutes at normal priority and
+    /// starved the opencode server before the warning was noticed).
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn demote_self_uses_a_real_taskpolicy_path() {
+        assert!(demote_self(), "no taskpolicy path succeeded");
+    }
+
+    #[test]
+    fn a_thermal_warning_backs_off() {
+        let quiet = "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\n";
+        let hot = "Currently in heavy thermal pressure\n";
+        assert!(!thermal_warning_from_pmset(quiet));
+        assert!(thermal_warning_from_pmset(hot));
+    }
     use super::*;
 
     #[test]

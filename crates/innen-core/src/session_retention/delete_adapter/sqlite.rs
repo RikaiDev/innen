@@ -19,10 +19,12 @@ pub(super) fn read_shared_store(path: &Path, sql: &str) -> Result<Vec<Value>, Er
             }
         }
         // Rebuild the WAL-index so the next attempt can open the database.
-        let _ = Command::new("sqlite3")
-            .arg(path)
-            .arg("PRAGMA wal_checkpoint(TRUNCATE);")
-            .output();
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+        ) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         if attempt + 1 < SQLITE_MUTATION_ATTEMPTS {
             std::thread::sleep(std::time::Duration::from_millis(
                 SQLITE_MUTATION_BACKOFF_MS * (attempt as u64 + 1),
@@ -50,24 +52,27 @@ pub(in crate::session_retention) fn run_sqlite_mutation(
 ) -> Result<(), Error> {
     let mut last = String::new();
     for attempt in 0..SQLITE_MUTATION_ATTEMPTS {
-        let output = Command::new("sqlite3")
-            .arg(path)
-            .arg(sql)
-            .output()
-            .map_err(|error| Error::Purge(format!("sqlite3: {error}")))?;
-        if output.status.success() {
-            return Ok(());
+        let outcome = (|| -> Result<(), rusqlite::Error> {
+            let conn = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+            )?;
+            conn.busy_timeout(std::time::Duration::from_millis(
+                SQLITE_MUTATION_BACKOFF_MS * (attempt as u64 + 1) * 100,
+            ))?;
+            conn.execute_batch(sql)
+        })();
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error.to_string().chars().take(512).collect(),
         }
-        last = String::from_utf8_lossy(&output.stderr)
-            .chars()
-            .take(512)
-            .collect::<String>();
-        last = last.trim().to_string();
         // Rebuild the WAL-index so the next attempt can open the database.
-        let _ = Command::new("sqlite3")
-            .arg(path)
-            .arg("PRAGMA wal_checkpoint(TRUNCATE);")
-            .output();
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+        ) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         if attempt + 1 < SQLITE_MUTATION_ATTEMPTS {
             std::thread::sleep(std::time::Duration::from_millis(
                 SQLITE_MUTATION_BACKOFF_MS * (attempt as u64 + 1),

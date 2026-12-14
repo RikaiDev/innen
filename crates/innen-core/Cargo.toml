@@ -21,6 +21,7 @@ walkdir = { workspace = true }
 regex = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
+rusqlite = "0.40"
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,10 +1,44 @@
 use super::activity::Activity;
 use super::*;
 use crate::session_retention::types::BLOCKER_NEEDS_COMPRESSION;
+use std::collections::HashMap;
+
+/// (session, source) -> (source_sha256, source_bytes, source_fingerprint, observed_utc).
+/// Built once from the materialized journal: a per-candidate scan over all
+/// 245k nodes was 5,214 × 245k comparisons of pure CPU.
+pub(super) type HashIndex = HashMap<(String, String), (String, u64, Option<String>, Option<String>)>;
+
+pub(super) fn build_hash_index(graph: &crate::graph::Materialized) -> HashIndex {
+    graph
+        .nodes
+        .values()
+        .filter_map(|node| {
+            if node.get("schema").and_then(Value::as_str) != Some(SCHEMA)
+                || node.get("extraction_complete").and_then(Value::as_bool) != Some(true)
+                || node.get("session_closed").and_then(Value::as_bool) != Some(true)
+            {
+                return None;
+            }
+            let key = (
+                node.get("session_id").and_then(Value::as_str)?.to_string(),
+                node.get("source").and_then(Value::as_str)?.to_string(),
+            );
+            let value = (
+                node.get("source_sha256").and_then(Value::as_str)?.to_string(),
+                node.get("source_bytes").and_then(Value::as_u64)?,
+                node.get("source_fingerprint").and_then(Value::as_str).map(str::to_string),
+                node.get("observed_utc").and_then(Value::as_str).map(str::to_string),
+            );
+            Some((key, value))
+        })
+        .collect()
+}
+
 
 pub(super) fn assess_candidate_with_graph(
     graph: &crate::graph::Materialized,
     candidate: &Candidate,
+    hash_index: &HashIndex,
 ) -> Result<Assessment, Error> {
     let targets = candidate_targets(candidate);
     if !targets.iter().any(|target| target.exists()) {
@@ -62,7 +96,57 @@ pub(super) fn assess_candidate_with_graph(
         Activity::Idle => {}
     }
 
-    let bundle = bundle(candidate)?;
+    // Reuse the last attested hash when the native bundle is provably
+    // unchanged: the inventory previously re-read and re-hashed all 5,214
+    // native sessions on every sweep (the remaining I/O wall, measured
+    // 2026-12-14). A fingerprint match skips the file reads entirely; a
+    // size+mtime older than the attestation does the same for receipts
+    // written before the fingerprint field existed.
+    let targets = candidate_targets(candidate);
+    let fingerprint = source_fingerprint(&targets);
+    let cached = hash_index
+        .get(&(candidate.id.clone(), candidate.source.as_str().to_string()))
+        .and_then(|(sha, bytes, stored_fp, observed)| {
+        let (sha, bytes) = (sha.as_str(), *bytes);
+        let fingerprint_ok = fingerprint
+            .as_deref()
+            .zip(stored_fp.as_deref())
+            .is_some_and(|(current, stored)| current == stored);
+        // Receipts written before source_fingerprint existed: a bundle whose
+        // size matches and whose newest mtime predates the attestation cannot
+        // have changed after it (strict <: same-second writes stay conservative).
+        let newest_secs = targets
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok())
+            .filter_map(|meta| meta.modified().ok())
+            .filter_map(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .max();
+        let total_bytes: u64 = targets
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .sum();
+        let legacy_ok = stored_fp.is_none()
+            && total_bytes == bytes
+            && matches!(
+                (newest_secs, observed.as_deref()),
+                (Some(mtime), Some(observed_at))
+                    if crate::journal::format_utc(mtime).as_str() < observed_at
+            );
+        if !fingerprint_ok && !legacy_ok {
+            return None;
+        }
+        Some((sha.to_string(), bytes))
+    });
+    let bundle = match cached {
+        Some((sha256, bytes)) => Bundle {
+            sha256,
+            bytes,
+            targets: targets.clone(),
+        },
+        None => bundle(candidate)?,
+    };
     let mut blockers = Vec::new();
     let mut blocker_codes = Vec::new();
 

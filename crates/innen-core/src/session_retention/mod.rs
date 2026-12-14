@@ -41,6 +41,7 @@ mod store;
 mod support;
 mod sweep;
 mod types;
+mod value;
 
 pub use attest::attest;
 pub use compact::{CompactRecord, COMPACT_DIR};
@@ -67,10 +68,10 @@ use types::{
 #[cfg(test)]
 use activity::session_activity;
 use activity::{assess_activity, Activity};
-use archive::{bundle, candidate_targets, find_candidate, measured_bytes};
+use archive::{bundle, candidate_targets, find_candidate, measured_bytes, source_fingerprint, Bundle};
 use compact::compact_and_attest;
 use delete_adapter::delete_candidate;
-use policy::assess_candidate_with_graph;
+use policy::{assess_candidate_with_graph, build_hash_index};
 use receipt::{record_purge_attempt, record_purge_failure};
 
 #[cfg(test)]

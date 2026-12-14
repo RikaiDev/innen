@@ -6,9 +6,22 @@ use super::delete_adapter::{
 };
 use super::*;
 use crate::session_retention::types::BLOCKER_NEEDS_COMPRESSION;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ID: &str = "e3a92b35-4931-427b-9adf-1baa29318ca6";
+
+/// Simulate age on a fixture file: the mtime is what the liveness check
+/// reads for mcode, so an "old session" fixture must carry an old mtime.
+fn age_file(path: &Path) {
+    let status = std::process::Command::new("touch")
+        .arg("-t")
+        .arg("202012250000")
+        .arg(path)
+        .status()
+        .expect("touch");
+    assert!(status.success());
+}
 
 /// A store that keeps one directory per session next to a shared index
 /// database must lose both: the directory holds the transcript, the index row
@@ -58,8 +71,12 @@ fn an_indexed_session_store_loses_its_directory_and_its_index_row() {
     sql("CREATE TABLE local_runtime_message_rows (session_id TEXT);");
     // The session's last write is far outside the recency window, so the
     // data-based liveness check reports it idle and the delete proceeds.
+    // The transcript's mtime is aged to match: a fresh mtime means the
+    // session is in progress (the row timestamp lags the transcript, and the
+    // 2026-12-14 sweep destroyed a live session on exactly that lag).
     sql("INSERT INTO local_runtime_sessions (session_id, updated_at_ms) VALUES ('mvs_test', 1577836800000);");
     sql("INSERT INTO local_runtime_messages (session_id) VALUES ('mvs_test');");
+    age_file(&transcript);
 
     let candidate = Candidate {
         id: "mvs_test".to_string(),
@@ -509,6 +526,24 @@ fn both_opencode_generations_are_inventoried() {
     assert_eq!(summary.already_cleaned, 0);
 }
 
+/// A bounded sweep records what it finished; the next invocation skips it.
+/// The fixture has one session, so the proof is checkpoint-and-skip rather
+/// than resume-to-a-second-session.
+#[test]
+fn a_budgeted_sweep_checkpoints_completed_sessions() {
+    let (kb, store, _source) = setup();
+    let first = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true, Some(1)).unwrap();
+    assert_eq!(first.compacted, 1, "the slice compacted its one session");
+    let progress = std::fs::read_to_string(kb.path().join(".innen/sweep-progress.json")).unwrap();
+    assert!(
+        progress.contains("innen.sweep-progress.v1") && progress.contains(ID),
+        "progress names the finished session: {progress}"
+    );
+
+    let second = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true, Some(1)).unwrap();
+    assert!(second.items.is_empty(), "checkpointed session is not redone: {second:?}");
+}
+
 /// The retention window is a keep decision, not a blocker: a session inside
 /// the window and a session whose native bundle is already gone are counted
 /// in their own summary fields, never as blocker codes.
@@ -610,7 +645,7 @@ fn sweep_dry_run_is_bounded_and_does_not_delete() {
         true,
     )
     .unwrap();
-    let receipt = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false).unwrap();
+    let receipt = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false, None).unwrap();
     assert_eq!(receipt.total, 1);
     assert_eq!(receipt.eligible, 1);
     assert_eq!(receipt.removed, 0);
@@ -622,11 +657,11 @@ fn sweep_dry_run_is_bounded_and_does_not_delete() {
 #[test]
 fn sweep_compacts_an_unattested_closed_session_then_purges_it() {
     let (kb, store, source) = setup();
-    let dry = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false).unwrap();
+    let dry = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false, None).unwrap();
     assert_eq!((dry.eligible, dry.compactable, dry.removed), (0, 1, 0));
     assert!(source.exists(), "a dry run never deletes");
 
-    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true).unwrap();
+    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true, None).unwrap();
     assert_eq!(
         (run.compacted, run.removed, run.failed),
         (1, 1, 0),
@@ -705,7 +740,8 @@ fn compaction_journals_its_conversation_node_when_unseeded() {
         project: None,
         parent_id: None,
     };
-    let record = compact_and_attest(kb.path(), &candidate, &[]).unwrap();
+    let journal = Journal::open(kb.path()).unwrap();
+    let (record, _appended) = compact_and_attest(&journal, kb.path(), &candidate, &[]).unwrap();
 
     let entries = Journal::open(kb.path()).unwrap().read_all().unwrap();
     let conversation_id = format!("conversation:claude:{ID}");
@@ -831,7 +867,7 @@ fn sweep_reports_native_files_kept_alive_by_other_hard_links() {
     fs::hard_link(&source, &mirror).unwrap();
     let bytes = fs::metadata(&source).unwrap().len();
 
-    let dry = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false).unwrap();
+    let dry = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false, None).unwrap();
     assert_eq!((dry.hard_linked, dry.hard_linked_bytes), (1, bytes));
     assert!(dry.items[0]
         .detail
@@ -839,7 +875,7 @@ fn sweep_reports_native_files_kept_alive_by_other_hard_links() {
         .unwrap()
         .contains("hard link"));
 
-    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true).unwrap();
+    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true, None).unwrap();
     assert_eq!(
         (run.removed, run.hard_linked, run.hard_linked_bytes),
         (1, 1, bytes)
@@ -855,7 +891,7 @@ fn sweep_reports_native_files_kept_alive_by_other_hard_links() {
 #[test]
 fn sweep_reports_no_hard_links_for_an_unshared_session() {
     let (kb, store, _source) = setup();
-    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true).unwrap();
+    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true, None).unwrap();
     assert_eq!(
         (run.removed, run.hard_linked, run.hard_linked_bytes),
         (1, 0, 0)

@@ -7,8 +7,9 @@
 
 use super::{sources::Located, ReadError};
 use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// OpenCode renamed its session/message tables in v2 (`session` -> `session_v2`,
 /// `message` -> `session_message`). Both schemas can coexist in one file, so the
@@ -301,42 +302,66 @@ pub(crate) fn database_child_sessions(path: &Path, id: &str) -> Result<Vec<Strin
 }
 
 pub(crate) fn sqlite(path: &Path, sql: &str) -> Result<Vec<Value>, ReadError> {
-    // No shell interpolation; ID syntax is validated before query construction.
-    // -readonly includes WAL state (unlike immutable=1) without data writes.
-    // SQL emits one JSON object per row. The system CLI's -json formatter
-    // stalled on real large message values; SQL JSON serialization did not.
-    // Disable interactive startup customization and headers for this protocol.
-    let output = Command::new("sqlite3")
-        .args([
-            "-init",
-            "/dev/null",
-            "-batch",
-            "-readonly",
-            "-noheader",
-            "-list",
-            "-cmd",
-            ".timeout 2000",
-        ])
-        .arg("--")
-        .arg(path)
-        .arg(sql)
-        .output()
-        .map_err(|e| ReadError(format!("sqlite3 required for OpenCode: {e}")))?;
-    if !output.status.success() {
-        return Err(ReadError(format!(
-            "sqlite3 {} ({}): {}",
-            path.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+    // Process-free database access. The old helper spawned `sqlite3` per
+    // query: a retention sweep issued >16,000 spawns, each reopening a large
+    // database and re-reading its pages — 750 MB/s of I/O, 27k tps, process
+    // state U. A single in-process connection keeps the page cache warm and
+    // lets WAL readers run in parallel across the sweep's worker threads.
+    // One read connection per store per worker thread: the sweep issues
+    // thousands of small queries, and opening a connection per query kept the
+    // schema parse and header reads on the hot path.
+    thread_local! {
+        static CONNECTIONS: RefCell<HashMap<PathBuf, rusqlite::Connection>> =
+            RefCell::new(HashMap::new());
     }
-    if output.stdout.is_empty() {
-        return Ok(Vec::new());
+    CONNECTIONS.with(|cell| {
+    let mut cache = cell.borrow_mut();
+    if !cache.contains_key(path) {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| err(path, e))?;
+        cache.insert(path.to_path_buf(), conn);
     }
-    serde_json::Deserializer::from_slice(&output.stdout)
-        .into_iter::<Value>()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| err(path, e))
+    let conn = &cache[path];
+    let mut stmt = conn.prepare(sql).map_err(|e| err(path, e))?;
+    let names: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    let rows = stmt
+        .query_map([], |row| {
+            let mut object = serde_json::Map::new();
+            for (index, name) in names.iter().enumerate() {
+                let value: rusqlite::types::Value = row.get(index)?;
+                let value = match value {
+                    rusqlite::types::Value::Null => Value::Null,
+                    rusqlite::types::Value::Integer(n) => serde_json::json!(n),
+                    rusqlite::types::Value::Real(f) => serde_json::json!(f),
+                    // SQL json_object() returns a JSON string in the C API.
+                    rusqlite::types::Value::Text(text) => {
+                        serde_json::from_str(&text).unwrap_or(Value::String(text))
+                    }
+                    rusqlite::types::Value::Blob(bytes) => serde_json::json!(bytes),
+                };
+                // The CLI's -json mode flattened a lone json_object(...) into
+                // the row itself; rusqlite uses the full expression as the
+                // column name. Restore that shape: callers read d/n/t.
+                if names.len() == 1 && name.starts_with("json_object(") {
+                    if let Value::Object(inner) = value {
+                        object.extend(inner);
+                        continue;
+                    }
+                }
+                object.insert(name.clone(), value);
+            }
+            Ok(Value::Object(object))
+        })
+        .map_err(|e| err(path, e))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| err(path, e))
+    })
 }
 
 fn err(path: &Path, e: impl std::fmt::Display) -> ReadError {

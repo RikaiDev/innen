@@ -91,6 +91,11 @@ pub(super) enum Commands {
         /// purge without deleting anything.
         #[arg(long)]
         dry_run: bool,
+        /// Process at most this many sessions this invocation (0 = all).
+        /// Bounded slices keep the background sweep below thermal and I/O
+        /// limits while the machine is doing other work.
+        #[arg(long, default_value_t = 40)]
+        budget: usize,
     },
     /// Inventory, attest, and evidence-gate native coding-session retention.
     Retention(RetentionArgs),

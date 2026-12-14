@@ -55,14 +55,36 @@ fn shared_store_activity(candidate: &Candidate) -> Activity {
     // Then recency: a write inside the window means the session may still be
     // in use even though no lease is held between operations.
     match last_write_ms(&db, candidate.source, id) {
-        Ok(Some(updated)) if now_ms - updated < SHARED_STORE_ACTIVE_WINDOW_MS => Activity::Active,
-        Ok(_) => Activity::Idle,
-        Err(detail) => Activity::Unknown(detail),
+        Ok(Some(updated)) if now_ms - updated < SHARED_STORE_ACTIVE_WINDOW_MS => {
+            return Activity::Active
+        }
+        Ok(_) => {}
+        Err(detail) => return Activity::Unknown(detail),
     }
+    // mcode is the one store whose row timestamp lags its transcript: the
+    // runtime appends messages without bumping the row, and a four-day-stale
+    // row described a session written today (2026-12-14 sweep destroyed a
+    // live session on exactly this lag). For a per-session transcript file
+    // the file mtime is the authoritative last-write. Shared-database stores
+    // (opencode, kilo) must NOT use this signal: their file mtime is
+    // store-wide, so one active session would mark every session live.
+    if candidate.source == Source::Mcode {
+        if let Ok(meta) = fs::metadata(&candidate.path) {
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(mtime_ms) = mtime.duration_since(UNIX_EPOCH) {
+                    let mtime_ms = mtime_ms.as_millis() as i64;
+                    if mtime_ms < now_ms && now_ms - mtime_ms < SHARED_STORE_ACTIVE_WINDOW_MS {
+                        return Activity::Active;
+                    }
+                }
+            }
+        }
+    }
+    Activity::Idle
 }
 
 /// The shared database file that holds one candidate's rows.
-fn shared_store_db(candidate: &Candidate) -> Option<PathBuf> {
+pub(super) fn shared_store_db(candidate: &Candidate) -> Option<PathBuf> {
     match candidate.source {
         Source::Opencode => Some(if candidate.path.is_dir() {
             candidate.path.join("opencode.db")

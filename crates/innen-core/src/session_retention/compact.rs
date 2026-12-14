@@ -36,10 +36,11 @@ pub struct CompactRecord {
 /// provenance edge and retention proof in the journal. Refuses when the native
 /// session is active or its bytes change while compacting.
 pub(super) fn compact_and_attest(
+    journal: &Journal,
     root: &Path,
     candidate: &Candidate,
     events: &[(String, Value)],
-) -> Result<CompactRecord, Error> {
+) -> Result<(CompactRecord, Vec<(String, Value)>), Error> {
     let before = bundle(candidate)?;
     match assess_activity(candidate, &before.targets) {
         Activity::Idle => {}
@@ -184,11 +185,26 @@ pub(super) fn compact_and_attest(
         &sha256[..16]
     );
     let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-    let journal = Journal::open(root).map_err(|error| Error::Journal(error.to_string()))?;
-    let append = |op: &str, payload: Value| {
-        journal
+    // The caller owns the single sweep-wide journal handle: opening here ran a
+    // whole-journal quarantine scan per session (~1.3 GB re-read × 533).
+    let mut appended: Vec<(String, Value)> = Vec::new();
+    let mut append = |op: &str, payload: Value| -> Result<(), Error> {
+        let id = journal
             .append(op, &payload)
-            .map_err(|error| Error::Journal(error.to_string()))
+            .map_err(|error| Error::Journal(error.to_string()))?;
+        // Return the event in the exact (text, wrapped-event) shape that
+        // read_journal_tail produces: the purge's session graph filters the
+        // text by session id and materializes the wrapped event.
+        let observed_utc = observed_utc_now();
+        let text = json!({
+            "id": id, "observed_utc": observed_utc, "op": op, "payload": payload.clone(),
+        })
+        .to_string();
+        let event = json!({
+            "id": id, "op": op, "payload": payload, "observed_utc": observed_utc,
+        });
+        appended.push((text, event));
+        Ok(())
     };
     if !conversation_known {
         append(
@@ -350,20 +366,24 @@ pub(super) fn compact_and_attest(
             "schema": SCHEMA,
             "session_id": candidate.id, "source": source,
             "source_sha256": before.sha256, "source_bytes": before.bytes,
+            "source_fingerprint": source_fingerprint(&before.targets),
             "knowledge_node_ids": [node_id],
             "extraction_complete": true, "session_closed": true,
             "observed_utc": observed_utc_now(),
         }),
     )?;
-    Ok(CompactRecord {
-        node_id,
-        path: relative,
-        sha256,
-        bytes,
-        messages,
-        source_sha256: before.sha256,
-        source_bytes: before.bytes,
-    })
+    Ok((
+        CompactRecord {
+            node_id,
+            path: relative,
+            sha256,
+            bytes,
+            messages,
+            source_sha256: before.sha256,
+            source_bytes: before.bytes,
+        },
+        appended,
+    ))
 }
 
 fn hex(bytes: &[u8]) -> String {

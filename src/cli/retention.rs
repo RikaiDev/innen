@@ -164,6 +164,7 @@ pub(super) fn cmd_retention(root: &std::path::Path, format: &str, args: &Retenti
                     source,
                     args.source_root.as_deref(),
                     args.execute,
+                    None,
                 )
                 .and_then(|receipt| {
                     let value = if args.details {

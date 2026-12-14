@@ -20,6 +20,7 @@ pub fn purge(
         .find(|candidate| candidate.id == id)
         .ok_or_else(|| Error::Proof(format!("session not found: {}:{id}", source.as_str())))?;
     purge_candidate(
+        &Journal::open(root).map_err(|error| Error::Journal(error.to_string()))?,
         root,
         candidate,
         &candidates,
@@ -31,6 +32,7 @@ pub fn purge(
 
 /// Purge one session of an already enumerated store (see [`inventory_of`]).
 pub(super) fn purge_candidate(
+    journal: &Journal,
     root: &Path,
     candidate: &Candidate,
     store: &[Candidate],
@@ -55,13 +57,12 @@ pub(super) fn purge_candidate(
     } else {
         None
     };
-    let assessment = match assess_candidate_with_graph(
-        &crate::session_retention::support::session_graph_from_events(
-            events,
-            candidate.id.as_str(),
-        ),
-        candidate,
-    ) {
+    let session_graph = crate::session_retention::support::session_graph_from_events(
+        events,
+        candidate.id.as_str(),
+    );
+    let hash_index = build_hash_index(&session_graph);
+    let assessment = match assess_candidate_with_graph(&session_graph, candidate, &hash_index) {
         Ok(assessment) => assessment,
         Err(error) => {
             if let Some(id) = attempt_id.as_deref() {
@@ -124,8 +125,7 @@ pub(super) fn purge_candidate(
         "deleted_targets": deleted_targets,
         "observed_utc": observed_utc_now(),
     });
-    Journal::open(root)
-        .map_err(|error| Error::Journal(error.to_string()))?
+    journal
         .append("node.upsert", &receipt)
         .map_err(|error| Error::Journal(error.to_string()))?;
     Ok(PurgeReceipt {
