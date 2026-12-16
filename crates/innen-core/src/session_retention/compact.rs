@@ -21,6 +21,20 @@ use std::io::Write;
 /// It lives under the gitignored harvest inbox: private transcripts never enter Git.
 pub const COMPACT_DIR: &str = "00-inbox/harvest/compact";
 
+/// Where one compaction's wall time went. The sweep reports these per
+/// session: the wall time is the sum of the parts, and a background job that
+/// cannot say where its minutes go cannot be made cheap.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct CompactTimings {
+    pub bundle_before_ms: u64,
+    pub dialogue_ms: u64,
+    pub bundle_after_ms: u64,
+    pub coverage_gate_ms: u64,
+    pub compress_ms: u64,
+    pub graph_ms: u64,
+    pub total_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CompactRecord {
     pub node_id: String,
@@ -30,6 +44,8 @@ pub struct CompactRecord {
     pub messages: usize,
     pub source_sha256: String,
     pub source_bytes: u64,
+    #[serde(default)]
+    pub timings: CompactTimings,
 }
 
 /// Write the compact transcript and record conversation, compact-transcript,
@@ -39,10 +55,14 @@ pub(super) fn compact_and_attest(
     journal: &Journal,
     root: &Path,
     candidate: &Candidate,
-    events: &[(String, Value)],
+    index: &crate::session_retention::support::SessionEventIndex,
+    events: &[Value],
 ) -> Result<(CompactRecord, Vec<(String, Value)>), Error> {
+    let started = std::time::Instant::now();
+    let mut timings = CompactTimings::default();
     let before = bundle(candidate)?;
-    match assess_activity(candidate, &before.targets) {
+    timings.bundle_before_ms = started.elapsed().as_millis() as u64;
+    match assess_activity(candidate, &before.targets, None) {
         Activity::Idle => {}
         Activity::Active => {
             return Err(Error::Proof(
@@ -66,6 +86,7 @@ pub(super) fn compact_and_attest(
     };
 
     let mut warnings: Vec<String> = Vec::new();
+    let dialogue_started = std::time::Instant::now();
     let result = (|| -> Result<(u64, usize, usize, layers::Layered, String), Error> {
         // Layered build: intent and reasoning verbatim, tool actions as
         // evidence digests (owner contract 2026-12-05, #1).
@@ -120,7 +141,10 @@ pub(super) fn compact_and_attest(
             return Err(error);
         }
     };
+    timings.dialogue_ms = dialogue_started.elapsed().as_millis() as u64;
+    let bundle_started = std::time::Instant::now();
     let after = bundle(candidate)?;
+    timings.bundle_after_ms = bundle_started.elapsed().as_millis() as u64;
     if after.sha256 != before.sha256 {
         let _ = fs::remove_file(&partial);
         return Err(Error::Proof(
@@ -132,7 +156,9 @@ pub(super) fn compact_and_attest(
     // part-only projection while the store held 56; the compact attested as
     // complete and the purge destroyed the originals. A short extraction now
     // refuses the compact, which keeps the session and surfaces the failure.
+    let gate_started = std::time::Instant::now();
     let native_floor = native_user_message_floor(&located, &candidate.id)?;
+    timings.coverage_gate_ms = gate_started.elapsed().as_millis() as u64;
     if let Some(native) = native_floor {
         if (user_messages as u64) < native {
             let _ = fs::remove_file(&partial);
@@ -160,6 +186,7 @@ pub(super) fn compact_and_attest(
     }
     let latest_checkpoint =
         crate::conversation::checkpoint::latest_checkpoint_for_session(root, &candidate.id)?;
+    let compress_started = std::time::Instant::now();
     let compressed = compress_conversation(CompressInput {
         session_id: &candidate.id,
         source: candidate.source,
@@ -170,8 +197,15 @@ pub(super) fn compact_and_attest(
         session_closed: true,
         latest_checkpoint: latest_checkpoint.as_ref(),
     })?;
-    let mut graph =
-        crate::session_retention::support::session_graph_from_events(events, &candidate.id);
+    timings.compress_ms = compress_started.elapsed().as_millis() as u64;
+    let graph_started = std::time::Instant::now();
+    let mut graph = crate::session_retention::support::session_graph_from_index(
+        index,
+        events,
+        &[],
+        &candidate.id,
+    );
+    timings.graph_ms = graph_started.elapsed().as_millis() as u64;
     // `write_compressed_conversation` inserts the conversation node into the
     // in-memory graph without journaling it. Snapshot journal-backed presence
     // first: checking after the write always sees the node as present and
@@ -192,9 +226,9 @@ pub(super) fn compact_and_attest(
         let id = journal
             .append(op, &payload)
             .map_err(|error| Error::Journal(error.to_string()))?;
-        // Return the event in the exact (text, wrapped-event) shape that
-        // read_journal_tail produces: the purge's session graph filters the
-        // text by session id and materializes the wrapped event.
+        // The purge's session graph materializes the fresh events on top of
+        // the indexed snapshot: the text carries the session id, the event
+        // carries the node and the edge.
         let observed_utc = observed_utc_now();
         let text = json!({
             "id": id, "observed_utc": observed_utc, "op": op, "payload": payload.clone(),
@@ -372,6 +406,7 @@ pub(super) fn compact_and_attest(
             "observed_utc": observed_utc_now(),
         }),
     )?;
+    timings.total_ms = started.elapsed().as_millis() as u64;
     Ok((
         CompactRecord {
             node_id,
@@ -381,6 +416,7 @@ pub(super) fn compact_and_attest(
             messages,
             source_sha256: before.sha256,
             source_bytes: before.bytes,
+            timings,
         },
         appended,
     ))

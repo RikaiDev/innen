@@ -10,7 +10,8 @@ pub fn inventory(
 ) -> Result<Vec<Assessment>, Error> {
     let candidates = find_all_candidates(source, source_root)
         .map_err(|error| Error::Conversation(error.to_string()))?;
-    inventory_of(root, &candidates)
+    let facts = SharedFacts::build(&candidates);
+    inventory_of(root, &candidates, &facts)
 }
 
 /// Assess an already enumerated store. Enumerating reads the tail of every
@@ -19,29 +20,47 @@ pub fn inventory(
 pub(super) fn inventory_of(
     root: &Path,
     candidates: &[Candidate],
+    facts: &SharedFacts,
 ) -> Result<Vec<Assessment>, Error> {
     let graph = load_graph(root)?;
-    let hash_index = build_hash_index(&graph);
-    candidates
+    inventory_with_graph(&graph, candidates, facts)
+}
+
+/// Assess an already enumerated store against a graph the caller loaded. The
+/// sweep loads the journal once for both the graph and the per-session event
+/// pairs; asking it to load the graph again would re-read 1.3 GB.
+pub(super) fn inventory_with_graph(
+    graph: &crate::graph::Materialized,
+    candidates: &[Candidate],
+    facts: &SharedFacts,
+) -> Result<Vec<Assessment>, Error> {
+    let hash_index = build_hash_index(graph);
+    let assessment_index = AssessmentIndex::build(graph);
+    Ok(candidates
         .iter()
         .map(|candidate| {
-            Ok(
-                assess_candidate_with_graph(&graph, candidate, &hash_index).unwrap_or_else(|error| Assessment {
-                    session_id: candidate.id.clone(),
-                    source: candidate.source.as_str().into(),
-                    modified: candidate.modified.clone(),
-                    source_bytes: 0,
-                    source_sha256: String::new(),
-                    eligible: false,
-                    in_progress: false,
-                    already_cleaned: false,
-                    blockers: vec![format!("assessment failed: {error}")],
-                    blocker_codes: vec![BLOCKER_ASSESSMENT_ERROR.into()],
-                    targets: candidate_targets(candidate),
-                }),
+            assess_candidate_with_graph(
+                graph,
+                candidate,
+                &hash_index,
+                &assessment_index,
+                Some(facts),
             )
+            .unwrap_or_else(|error| Assessment {
+                session_id: candidate.id.clone(),
+                source: candidate.source.as_str().into(),
+                modified: candidate.modified.clone(),
+                source_bytes: 0,
+                source_sha256: String::new(),
+                eligible: false,
+                in_progress: false,
+                already_cleaned: false,
+                blockers: vec![format!("assessment failed: {error}")],
+                blocker_codes: vec![BLOCKER_ASSESSMENT_ERROR.into()],
+                targets: candidate_targets(candidate),
+            })
         })
-        .collect()
+        .collect())
 }
 
 pub fn summarize_inventory(assessments: &[Assessment]) -> InventorySummary {

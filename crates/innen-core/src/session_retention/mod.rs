@@ -11,7 +11,6 @@
 
 use crate::conversation::resume::{find_all_candidates, Candidate};
 use crate::conversation::sources::{self, Source};
-use crate::graph::materialize;
 use crate::journal::{observed_utc_now, Journal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,11 +54,14 @@ pub use types::{
 };
 
 pub use injected::read_injected_context;
+#[cfg(test)]
 use inventory::inventory_of;
-use purge::purge_candidate;
+use inventory::inventory_with_graph;
+use purge::{purge_candidate, JournalScope};
 pub(crate) use support::load_journal_events_cached;
 pub use support::record_query_telemetry;
 use support::{hard_links, io, load_graph};
+pub(crate) use support::SessionEventIndex;
 use types::{
     TargetIdentity, BLOCKER_ACTIVITY_UNKNOWN, BLOCKER_ASSESSMENT_ERROR,
     BLOCKER_ATTESTATION_MISSING, BLOCKER_CHILD_SESSIONS, BLOCKER_KNOWLEDGE_MISSING, SCHEMA,
@@ -67,11 +69,13 @@ use types::{
 
 #[cfg(test)]
 use activity::session_activity;
-use activity::{assess_activity, Activity};
-use archive::{bundle, candidate_targets, find_candidate, measured_bytes, source_fingerprint, Bundle};
+use activity::{assess_activity, Activity, SharedFacts};
+use archive::{
+    bundle, candidate_targets, find_candidate, measured_bytes, source_fingerprint, Bundle,
+};
 use compact::compact_and_attest;
 use delete_adapter::delete_candidate;
-use policy::{assess_candidate_with_graph, build_hash_index};
+use policy::{assess_candidate_with_graph, build_hash_index, AssessmentIndex};
 use receipt::{record_purge_attempt, record_purge_failure};
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
-pub(super) fn record_purge_attempt(root: &Path, candidate: &Candidate) -> Result<String, Error> {
+pub(super) fn record_purge_attempt(journal: &Journal, candidate: &Candidate) -> Result<String, Error> {
     let observed_utc = observed_utc_now();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -13,7 +13,7 @@ pub(super) fn record_purge_attempt(root: &Path, candidate: &Candidate) -> Result
         nonce
     );
     append_retention_node(
-        root,
+        journal,
         &json!({
             "id": id,
             "type": "SessionPurgeAttempt",
@@ -30,13 +30,13 @@ pub(super) fn record_purge_attempt(root: &Path, candidate: &Candidate) -> Result
 }
 
 pub(super) fn record_purge_failure(
-    root: &Path,
+    journal: &Journal,
     attempt_id: &str,
     candidate: &Candidate,
     reason: &str,
 ) -> Result<(), Error> {
     append_retention_node(
-        root,
+        journal,
         &json!({
             "id": format!("{attempt_id}:failure"),
             "type": "SessionPurgeFailure",
@@ -53,9 +53,8 @@ pub(super) fn record_purge_failure(
     )
 }
 
-fn append_retention_node(root: &Path, payload: &Value) -> Result<(), Error> {
-    Journal::open(root)
-        .map_err(|error| Error::Journal(error.to_string()))?
+fn append_retention_node(journal: &Journal, payload: &Value) -> Result<(), Error> {
+    journal
         .append("node.upsert", payload)
         .map(|_| ())
         .map_err(|error| Error::Journal(error.to_string()))

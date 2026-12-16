@@ -67,7 +67,7 @@ pub(super) fn delete_candidate(
         ));
     }
     verify_target_identities(&identities)?;
-    match assess_activity(candidate, &assessment.targets) {
+    match assess_activity(candidate, &assessment.targets, None) {
         Activity::Idle => {}
         Activity::Active => {
             return Err(Error::Purge(

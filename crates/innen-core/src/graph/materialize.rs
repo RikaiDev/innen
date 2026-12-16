@@ -180,6 +180,17 @@ pub fn materialize(
     as_of: Option<&str>,
     include_expired: bool,
 ) -> Materialized {
+    materialize_stream(events.iter(), as_of, include_expired)
+}
+
+/// The same graph from any stream of borrowed events, in one pass. A sweep
+/// that already parsed the journal materializes from those values instead of
+/// reading and parsing the 1.3 GB file a second time.
+pub fn materialize_stream<'a>(
+    events: impl IntoIterator<Item = &'a serde_json::Value>,
+    as_of: Option<&str>,
+    include_expired: bool,
+) -> Materialized {
     let mut nodes: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
     let mut edges: Vec<StoredEdge> = Vec::new();

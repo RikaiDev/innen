@@ -14,31 +14,54 @@ pub fn purge(
     let id = sources::validate_id(session_id).map_err(|error| Error::Proof(error.to_string()))?;
     let candidates = find_all_candidates(Some(source), source_root)
         .map_err(|error| Error::Conversation(error.to_string()))?;
-    let events_with_text = crate::session_retention::support::load_journal_events_with_text(root)?;
+    // One read, one parse: the journal's reader validates the file and hands
+    // back the events the session graph is filtered from.
+    let (journal, events) =
+        Journal::open_with_events(root).map_err(|error| Error::Journal(error.to_string()))?;
+    let index = crate::session_retention::support::SessionEventIndex::build(
+        &events,
+        std::slice::from_ref(&id),
+    );
     let candidate = candidates
         .iter()
         .find(|candidate| candidate.id == id)
         .ok_or_else(|| Error::Proof(format!("session not found: {}:{id}", source.as_str())))?;
     purge_candidate(
-        &Journal::open(root).map_err(|error| Error::Journal(error.to_string()))?,
-        root,
+        &journal,
         candidate,
         &candidates,
         source_root,
         execute,
-        &events_with_text,
+        &JournalScope {
+            index: &index,
+            events: &events,
+            appended: &[],
+        },
     )
+}
+
+/// The journal state one purge reads.
+///
+/// The sweep holds one parsed snapshot for the whole run and hands each purge
+/// the session's own freshly appended events; grouping them keeps the purge
+/// signature about the session, not about the journal's plumbing.
+pub(super) struct JournalScope<'a> {
+    /// The journal's session index.
+    pub index: &'a crate::session_retention::support::SessionEventIndex,
+    /// The parsed journal snapshot.
+    pub events: &'a [Value],
+    /// The events this run just wrote for the session.
+    pub appended: &'a [(String, Value)],
 }
 
 /// Purge one session of an already enumerated store (see [`inventory_of`]).
 pub(super) fn purge_candidate(
     journal: &Journal,
-    root: &Path,
     candidate: &Candidate,
     store: &[Candidate],
     source_root: Option<&Path>,
     execute: bool,
-    events: &[(String, Value)],
+    scope: &JournalScope<'_>,
 ) -> Result<PurgeReceipt, Error> {
     let source = candidate.source;
     let session_id = candidate.id.as_str();
@@ -53,20 +76,36 @@ pub(super) fn purge_candidate(
         }
     }
     let attempt_id = if execute {
-        Some(record_purge_attempt(root, candidate)?)
+        Some(record_purge_attempt(journal, candidate)?)
     } else {
         None
     };
-    let session_graph = crate::session_retention::support::session_graph_from_events(
-        events,
+    let graph_started = std::time::Instant::now();
+    let session_graph = crate::session_retention::support::session_graph_from_index(
+        scope.index,
+        scope.events,
+        scope.appended,
         candidate.id.as_str(),
     );
+    eprintln!(
+        "{{\"session\":\"{}\",\"source\":\"{}\",\"step\":\"purge-graph\",\"ms\":{}}}",
+        candidate.id,
+        source.as_str(),
+        graph_started.elapsed().as_millis()
+    );
     let hash_index = build_hash_index(&session_graph);
-    let assessment = match assess_candidate_with_graph(&session_graph, candidate, &hash_index) {
+    let assessment_index = AssessmentIndex::build(&session_graph);
+    let assessment = match assess_candidate_with_graph(
+        &session_graph,
+        candidate,
+        &hash_index,
+        &assessment_index,
+        None,
+    ) {
         Ok(assessment) => assessment,
         Err(error) => {
             if let Some(id) = attempt_id.as_deref() {
-                record_purge_failure(root, id, candidate, &error.to_string())?;
+                record_purge_failure(journal, id, candidate, &error.to_string())?;
             }
             return Err(error);
         }
@@ -85,7 +124,7 @@ pub(super) fn purge_candidate(
         };
         let error = Error::Proof(reason);
         if let Some(id) = attempt_id.as_deref() {
-            record_purge_failure(root, id, candidate, &error.to_string())?;
+            record_purge_failure(journal, id, candidate, &error.to_string())?;
         }
         return Err(error);
     }
@@ -107,7 +146,7 @@ pub(super) fn purge_candidate(
         Ok(targets) => targets,
         Err(error) => {
             if let Some(id) = attempt_id.as_deref() {
-                record_purge_failure(root, id, candidate, &error.to_string())?;
+                record_purge_failure(journal, id, candidate, &error.to_string())?;
             }
             return Err(error);
         }

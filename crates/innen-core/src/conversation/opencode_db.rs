@@ -315,52 +315,53 @@ pub(crate) fn sqlite(path: &Path, sql: &str) -> Result<Vec<Value>, ReadError> {
             RefCell::new(HashMap::new());
     }
     CONNECTIONS.with(|cell| {
-    let mut cache = cell.borrow_mut();
-    if !cache.contains_key(path) {
-        let conn = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|e| err(path, e))?;
-        cache.insert(path.to_path_buf(), conn);
-    }
-    let conn = &cache[path];
-    let mut stmt = conn.prepare(sql).map_err(|e| err(path, e))?;
-    let names: Vec<String> = stmt
-        .column_names()
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect();
-    let rows = stmt
-        .query_map([], |row| {
-            let mut object = serde_json::Map::new();
-            for (index, name) in names.iter().enumerate() {
-                let value: rusqlite::types::Value = row.get(index)?;
-                let value = match value {
-                    rusqlite::types::Value::Null => Value::Null,
-                    rusqlite::types::Value::Integer(n) => serde_json::json!(n),
-                    rusqlite::types::Value::Real(f) => serde_json::json!(f),
-                    // SQL json_object() returns a JSON string in the C API.
-                    rusqlite::types::Value::Text(text) => {
-                        serde_json::from_str(&text).unwrap_or(Value::String(text))
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(path) {
+            let conn = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| err(path, e))?;
+            cache.insert(path.to_path_buf(), conn);
+        }
+        let conn = &cache[path];
+        let mut stmt = conn.prepare(sql).map_err(|e| err(path, e))?;
+        let names: Vec<String> = stmt
+            .column_names()
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let rows = stmt
+            .query_map([], |row| {
+                let mut object = serde_json::Map::new();
+                for (index, name) in names.iter().enumerate() {
+                    let value: rusqlite::types::Value = row.get(index)?;
+                    let value = match value {
+                        rusqlite::types::Value::Null => Value::Null,
+                        rusqlite::types::Value::Integer(n) => serde_json::json!(n),
+                        rusqlite::types::Value::Real(f) => serde_json::json!(f),
+                        // SQL json_object() returns a JSON string in the C API.
+                        rusqlite::types::Value::Text(text) => {
+                            serde_json::from_str(&text).unwrap_or(Value::String(text))
+                        }
+                        rusqlite::types::Value::Blob(bytes) => serde_json::json!(bytes),
+                    };
+                    // The CLI's -json mode flattened a lone json_object(...) into
+                    // the row itself; rusqlite uses the full expression as the
+                    // column name. Restore that shape: callers read d/n/t.
+                    if names.len() == 1 && name.starts_with("json_object(") {
+                        if let Value::Object(inner) = value {
+                            object.extend(inner);
+                            continue;
+                        }
                     }
-                    rusqlite::types::Value::Blob(bytes) => serde_json::json!(bytes),
-                };
-                // The CLI's -json mode flattened a lone json_object(...) into
-                // the row itself; rusqlite uses the full expression as the
-                // column name. Restore that shape: callers read d/n/t.
-                if names.len() == 1 && name.starts_with("json_object(") {
-                    if let Value::Object(inner) = value {
-                        object.extend(inner);
-                        continue;
-                    }
+                    object.insert(name.clone(), value);
                 }
-                object.insert(name.clone(), value);
-            }
-            Ok(Value::Object(object))
-        })
-        .map_err(|e| err(path, e))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| err(path, e))
+                Ok(Value::Object(object))
+            })
+            .map_err(|e| err(path, e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| err(path, e))
     })
 }
 

@@ -49,19 +49,15 @@ static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 pub(super) fn demote_self() -> bool {
     let pid = std::process::id().to_string();
     #[cfg(target_os = "macos")]
-    let ok = [
-        "/usr/sbin/taskpolicy",
-        "/usr/bin/taskpolicy",
-        "taskpolicy",
-    ]
-    .iter()
-    .any(|program| {
-        Command::new(program)
-            .args(["-b", "-p", &pid])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    });
+    let ok = ["/usr/sbin/taskpolicy", "/usr/bin/taskpolicy", "taskpolicy"]
+        .iter()
+        .any(|program| {
+            Command::new(program)
+                .args(["-b", "-p", &pid])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        });
     #[cfg(target_os = "linux")]
     let ok = Command::new("renice")
         .args(["-n", "19", "-p", &pid])
@@ -179,7 +175,10 @@ fn thermal_warning_from_pmset(text: &str) -> bool {
 fn host_thermal_warning() -> bool {
     #[cfg(target_os = "macos")]
     {
-        let Ok(output) = Command::new("/usr/bin/pmset").args(["-g", "therm"]).output() else {
+        let Ok(output) = Command::new("/usr/bin/pmset")
+            .args(["-g", "therm"])
+            .output()
+        else {
             return false;
         };
         thermal_warning_from_pmset(&String::from_utf8_lossy(&output.stdout))

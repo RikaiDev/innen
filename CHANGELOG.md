@@ -4,12 +4,35 @@
 
 ### Changed
 
-- **The sweep is time-sliced.** `innen ingest` now takes `--budget N`
-  (default 40; `0` means all). Each invocation processes at most N sessions,
-  records the finished ids in `.innen/sweep-progress.json` atomically, and the
-  next invocation resumes past them. A background sweep no longer monopolises
-  the machine for a whole batch; bounded slices stay under thermal and I/O
-  limits while other work runs. The receipt reports `sliced` and `remaining`.
+- **The sweep is time-sliced, and the budget is the slice's total work.**
+  `innen ingest` now takes `--budget N` (default 40; `0` means all). Each
+  invocation processes at most N sessions IN TOTAL — the dispatch queue and the
+  compaction queue used to take a budget each, so `--budget 40` processed 80
+  sessions while the receipt promised "at most N" — records the finished ids in
+  `.innen/sweep-progress.json` atomically, and the next invocation resumes past
+  them. A background sweep no longer monopolises the machine for a whole batch;
+  bounded slices stay under thermal and I/O limits while other work runs. The
+  receipt reports `sliced` and `remaining`, and `remaining` now also counts the
+  sessions a slice failed or kept, so "remaining 0" means the slice really did
+  finish its work.
+  Measured on the production knowledge base (2026-12-17): a `--budget 40` slice
+  ran **71 s** with **1,006 MiB** peak RSS, touched exactly **40** sessions
+  (20 bulk-purged, 15 compacted-and-purged, 5 refused by the evidence gate),
+  and no phase took more than 49% of the slice.
+- **The slice has a wall-clock bound.** The budget is a session count; the
+  contract is a bounded background job (40 sessions in ≤ 600 s, measured). A
+  slice therefore stops scheduling new work after 15 s per budgeted session,
+  and the aggregate workers yield to memory pressure between deletes instead of
+  running a burst of unlinks and commits.
+- **Shared-store sessions are deleted per store, not per session.** The stores
+  that keep every session as rows in one file (opencode, kilo) are now purged
+  with ONE `BEGIN IMMEDIATE … COMMIT` per store: one connection, one fsync for
+  the whole slice, instead of one transaction — and one CLI startup — per
+  session. The delete is schema-driven, so every session-keyed table is
+  cleared, and the owner table comes from the store's own generation list.
+  Measured on the production slice: the aggregate phase took 869 ms for 20
+  sessions deleted in one transaction per store, against 14,328 ms for 40
+  sessions under the per-session shape.
 - **Coexistence under concurrent heavy work.** The sweep's OS-level contract
   (Darwin background class via `taskpolicy -b`, backoff on rising memory
   pressure or swap growth) had been weakened by the parallel rewrite: workers
@@ -17,6 +40,17 @@
   Pressure is now checked before every session with one cached kernel reading
   per two seconds shared by all workers, and the demotion result is recorded
   in the receipt. A background sweep needs no exclusive machine.
+- **The sweep scopes a session's graph from an index, not from a journal
+  rescan.** Each session's graph used to be built by scanning every journal
+  event's serialized text for the session id — 1.33 GB per session, twice per
+  session (compaction and purge): 42–111 s each, measured 2026-12-16. The
+  journal is now parsed once and indexed by session (the node id, the edge
+  endpoints and `payload.session_id` — the fields `materialize` reads), and a
+  session's graph is projected from that index; the knowledge nodes a receipt
+  names are pulled in by id. A `--budget 5` slice on the production knowledge
+  base went from **747 s to 139 s**, and per-session graph time from
+  42,698–107,717 ms to 0–36 ms. The journal's raw lines are dropped as they
+  are parsed, so the 1.3 GB of text never sits in memory beside the graph.
 
 ### Fixed
 
@@ -49,15 +83,12 @@
   purge assessment needs no journal re-read.
 - **Retention sweep triages by value (80/20, owner contract 2026-12-14).**
   Dispatch/worker runs — mcode local-runtime PTC single-turn invocations, and
-  shared-store sessions with no parent and at most five messages (95% of the
-  production opencode store, measured) — are bulk-purged under one aggregate
-  journal record (`retention.aggregate_purge`: ids, bytes, provenance),
-  never individually compacted. A full sweep of the production knowledge
-  base went from 4,794 compactable sessions to 533 substantive ones
-  (measured 2026-12-14).
-
-### Fixed
-
+  shared-store sessions that either carry a parent id (the dispatcher spawned
+  them) or hold at most five messages (95% of the production opencode store,
+  measured) — are bulk-purged under one aggregate journal record
+  (`retention.aggregate_purge`: ids, bytes, provenance), never individually
+  compacted. A full sweep of the production knowledge base went from 4,794
+  compactable sessions to 533 substantive ones (measured 2026-12-14).
 - **mcode liveness reads the transcript mtime.** The
   `local_runtime_sessions.updated_at_ms` row lags the transcript: the runtime
   appends messages without bumping the row, so a four-day-stale row described
@@ -65,6 +96,63 @@
   exactly that lag. The per-session transcript mtime is now checked before
   any idle verdict (mcode only — shared-database stores have store-wide file
   mtimes, which would mark every session live).
+- **The aggregate dispatch purge could never delete a shared-store session.**
+  The bulk-purge worker built its assessment from a hash of the whole database
+  file, while the delete adapter compares the source adapter's own digest (a
+  shared store's session rows). The two digests can never match, so every
+  shared-store dispatch purge failed with "source changed after eligibility
+  check" — and each attempt re-read 2.3 GB. The worker now uses the same
+  bundle the adapter compares; a `--budget 40` slice purged 40 dispatch-noise
+  sessions (measured 2026-12-17).
+- **A shared store's hand-written table list drifted from its schema.**
+  Copilot grew `assistant_usage_events`; the purge never deleted its rows and
+  the verification (which reads the schema) failed the purge with "table
+  assistant_usage_events still holds 497 rows" (2026-12-16). The deletion now
+  reads the store's own schema, so every session-keyed table is cleared, the
+  statements run as one transaction per store, and the table list is read
+  in-process instead of spawning `sqlite3` per session.
+- **A refused compaction was not counted in the receipt.** The refusal happens
+  before the purge step, so the counter never saw it: the items said "failed"
+  while `failed` said 0 (five refused compactions in one production slice,
+  2026-12-17).
+- **Every dispatch-noise session now goes under the aggregate record.** The
+  triage skipped the sessions that were already eligible, so those were purged
+  one by one with their own records — the aggregate record then described only
+  part of what the slice deleted. The triage now covers every session, and a
+  session the store lists children for is never part of it: deleting a parent
+  takes its children with it, which the per-session policy has always blocked.
+  The store is asked again right before the delete, because the answer can
+  change between the triage and the purge.
+- **A shared store's live owner table survived every purge.** The delete looked
+  for a table NAMED `session`; opencode's live generation is `session_v2`, so
+  the child rows went and the session row stayed — the store still listed the
+  session (measured 2026-12-17). The owner table now comes from the store's
+  own generation list, and the verification checks it too.
+- **A session directory holding the store's shared database was removed
+  wholesale.** When a store cannot resolve a session's own directory, the
+  candidate's path IS the shared database file; deleting "the session
+  directory" then deleted the whole database directory, with every other
+  session's rows inside it (mcode's `sqlite/runtime-state.sqlite`). The delete
+  now refuses that case before it touches the store.
+- **The receipt's counters could disagree with its own items.** The counters
+  were atomics read once per depth group and added up: a second group added the
+  running total again, and the native-bytes counter was never incremented at
+  all. Every counter is now derived from the item list, which is the single
+  source of truth.
+- **A whitespace-only journal line was silently skipped.** It is not valid
+  JSON: skipping it left the invalid line in the journal and the repair never
+  saw it. The journal's repair path now streams the file instead of reading
+  1.33 GB into one String, and an append takes the same exclusive lock as the
+  repair window — an append that raced a repair wrote into the replaced inode
+  and the event was lost.
+- **The sweep checkpoint could be written by two sweeps at once.** The
+  temporary file had a fixed name, so one sweep could rename it while the
+  other still held it open. The checkpoint now uses a unique temporary name,
+  fsyncs it, and is written after the aggregate purge, so a bulk-purged session
+  is not re-triaged by the next slice.
+- **The phase clock started after the demotion**, so `phase_ms.demote` was
+  always 0 and the receipt could not say whether the background class was
+  actually entered.
 
 ## [0.27.1] - 2026-12-08
 

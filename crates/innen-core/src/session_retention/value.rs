@@ -22,15 +22,41 @@ const DISPATCH_MAX_BYTES: u64 = 64 * 1024;
 /// runs (fleet dispatches, one-off Q&A): measured on the production store,
 /// 4,398 of 4,636 opencode sessions (95%) sit at or below it. The owner's
 /// 80/20 contract puts them outside full compaction.
-const DISPATCH_MAX_MESSAGES: i64 = 5;
+pub(super) const DISPATCH_MAX_MESSAGES: i64 = 5;
 
+#[cfg(test)]
 pub fn is_dispatch_noise(candidate: &Candidate, db: Option<&Path>) -> bool {
+    is_dispatch_noise_with(candidate, db, None)
+}
+
+/// The same decision with facts a sweep already read in bulk. `facts` removes
+/// the per-session query (and the whole-transcript read below): on the
+/// production store those were 9,000+ single-row queries and 1.3 GB of
+/// transcript reads per pass, all serving one boolean.
+pub(super) fn is_dispatch_noise_with(
+    candidate: &Candidate,
+    db: Option<&Path>,
+    facts: Option<&super::activity::SharedFacts>,
+) -> bool {
     match candidate.source {
         Source::Mcode => {
-            let Ok(text) = std::fs::read_to_string(&candidate.path) else {
+            // Only the first few lines matter: a dispatch transcript has at
+            // most DISPATCH_MAX_LINES. Reading 300 KB to count four newlines
+            // was 1.3 GB per pass.
+            let Ok(file) = std::fs::File::open(&candidate.path) else {
                 return false;
             };
-            if text.lines().count() > DISPATCH_MAX_LINES {
+            let mut reader = std::io::BufReader::new(file);
+            let mut lines = 0usize;
+            let mut line = String::new();
+            while lines <= DISPATCH_MAX_LINES {
+                line.clear();
+                match std::io::BufRead::read_line(&mut reader, &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => lines += 1,
+                }
+            }
+            if lines > DISPATCH_MAX_LINES {
                 return false;
             }
             let manifest = candidate.path.with_file_name("manifest.json");
@@ -38,20 +64,25 @@ pub fn is_dispatch_noise(candidate: &Candidate, db: Option<&Path>) -> bool {
                 return m.contains("\"source\": \"local-runtime\"")
                     || m.contains("\"source\":\"local-runtime\"");
             }
-            text.len() as u64 <= DISPATCH_MAX_BYTES
+            std::fs::metadata(&candidate.path)
+                .map(|meta| meta.len() <= DISPATCH_MAX_BYTES)
+                .unwrap_or(false)
         }
         Source::Opencode | Source::Kilo => {
+            if let Some(verdict) = facts.and_then(|facts| facts.dispatch(candidate)) {
+                return verdict;
+            }
             let Some(db) = db else { return false };
             let id = candidate.id.as_str();
             let sql = match candidate.source {
                 Source::Opencode => format!(
-                    "SELECT json_object('d', parent_id IS NOT NULL \
+                    "SELECT json_object('d', (parent_id IS NOT NULL AND parent_id <> '') \
                      OR (SELECT count(*) FROM session_message m \
                          WHERE m.session_id = session_v2.id) <= {DISPATCH_MAX_MESSAGES}) \
                      FROM session_v2 WHERE id='{id}'"
                 ),
                 _ => format!(
-                    "SELECT json_object('d', parent_id IS NOT NULL) \
+                    "SELECT json_object('d', (parent_id IS NOT NULL AND parent_id <> '')) \
                      FROM session WHERE id='{id}'"
                 ),
             };
@@ -67,6 +98,27 @@ pub fn is_dispatch_noise(candidate: &Candidate, db: Option<&Path>) -> bool {
         }
         _ => false,
     }
+}
+
+/// The bulk-delete rule for dispatch noise.
+///
+/// Two conditions, both required:
+/// - the session is dispatch noise (the classifier above), and
+/// - the store lists no child session for it. A session with children is a
+///   PARENT, and deleting it takes its children with it — the policy blocks
+///   that for the per-session path, and the aggregate path must honour the
+///   same rule instead of fabricating an eligible assessment.
+pub(super) fn is_bulk_dispatch_noise(
+    candidate: &Candidate,
+    db: Option<&Path>,
+    facts: Option<&super::activity::SharedFacts>,
+) -> bool {
+    if let Some(facts) = facts {
+        if facts.has_children(candidate) == Some(true) {
+            return false;
+        }
+    }
+    is_dispatch_noise_with(candidate, db, facts)
 }
 
 #[cfg(test)]
@@ -132,11 +184,14 @@ mod tests {
         assert!(!is_dispatch_noise(&candidate, None));
     }
 
-    /// The opencode dispatch rule reads the shared store: a session with no
-    /// parent and at most DISPATCH_MAX_MESSAGES messages is a single-prompt
-    /// run (fleet dispatch or one-off Q&A) — measured at 95% of the store.
+    /// The opencode dispatch rule reads the shared store: a session with at
+    /// most DISPATCH_MAX_MESSAGES messages is a single-prompt run (fleet
+    /// dispatch or one-off Q&A) — measured at 95% of the store — and a session
+    /// that carries a parent id is a dispatch run too, because the dispatcher
+    /// spawned it. The rule is "carries a parent OR has few messages", not
+    /// "has no parent AND few messages".
     #[test]
-    fn a_short_childless_opencode_session_is_dispatch_noise() {
+    fn a_short_opencode_session_is_dispatch_noise() {
         let store = tempfile::tempdir().unwrap();
         let db = store.path().join("opencode.db");
         for sql in [
@@ -179,5 +234,43 @@ mod tests {
         };
         assert!(is_dispatch_noise(&candidate("ses_short"), Some(&db)));
         assert!(!is_dispatch_noise(&candidate("ses_deep"), Some(&db)));
+    }
+
+    /// A session the dispatcher spawned carries a parent id, however long its
+    /// transcript is: it is a dispatch run, not a substantive conversation.
+    /// The old doc comment claimed the opposite rule ("no parent AND few
+    /// messages"), which is why a parent session looked substantive while a
+    /// child session with 40 messages looked substantive too.
+    #[test]
+    fn a_spawned_opencode_child_is_dispatch_noise() {
+        let store = tempfile::tempdir().unwrap();
+        let db = store.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,time_updated INTEGER);
+             CREATE TABLE session_message(message_id TEXT PRIMARY KEY,session_id TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 VALUES('ses_child', 'ses_parent', 0)",
+            [],
+        )
+        .unwrap();
+        for n in 0..40 {
+            conn.execute(
+                "INSERT INTO session_message VALUES(?1, 'ses_child')",
+                [format!("cm{n}")],
+            )
+            .unwrap();
+        }
+        let candidate = Candidate {
+            id: "ses_child".into(),
+            source: Source::Opencode,
+            modified: None,
+            path: db.clone(),
+            project: None,
+            parent_id: None,
+        };
+        assert!(is_dispatch_noise(&candidate, Some(&db)));
     }
 }
