@@ -164,7 +164,10 @@ pub fn load_database_after(
 
 /// The v2 spine envelope, shared by the paged and streaming reads so the two
 /// paths cannot drift apart again — the drift was the v1-invisible bug.
-const SPINE_BODY: &str = "'id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',CASE WHEN m.type='user' THEN json(json_array(json_object('type','text','text',json_extract(m.data,'$.text')))) ELSE COALESCE(NULLIF((SELECT json(json_group_array(json(p.data) ORDER BY p.ordinal)) FROM session_part p WHERE p.message_id=m.id),'[]'),json(json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary')))))) END";
+/// `parts` is marked as JSON at the outermost level: SQLite does not promise
+/// that the mark survives `COALESCE` or a subquery, and without it the parts
+/// arrive as one string.
+const SPINE_BODY: &str = "'id',m.id,'message',json_object('role',m.type,'time',json_extract(m.data,'$.time'),'agent',json_extract(m.data,'$.agent'),'model',json_extract(m.data,'$.model'),'status',json_extract(m.data,'$.status'),'summary',json_extract(m.data,'$.summary')),'parts',json(CASE WHEN m.type='user' THEN json(json_array(json_object('type','text','text',json_extract(m.data,'$.text')))) ELSE COALESCE(NULLIF((SELECT json(json_group_array(json(p.data) ORDER BY p.ordinal)) FROM session_part p WHERE p.message_id=m.id),'[]'),json(json_array(json_object('type','text','text',COALESCE(json_extract(m.data,'$.text'),json_extract(m.data,'$.summary')))))) END)";
 
 /// The v1 envelope (role inside `message.data`), shared by both read paths.
 const V1_BODY: &str = "'id',m.id,'message',json(m.data),'parts',json((SELECT json_group_array(json(p.data)) FROM (SELECT data FROM part WHERE message_id=m.id ORDER BY time_created,id) p))";

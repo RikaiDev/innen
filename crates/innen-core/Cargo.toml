@@ -22,7 +22,9 @@ walkdir = { workspace = true }
 regex = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
-rusqlite = "0.44"
+# Bundled: the SQLite of the host may be older than the bindings need, and its
+# security fixes are not ours to choose.
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

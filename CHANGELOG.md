@@ -27,6 +27,8 @@
   matches and list nodes that share a single word with it.
 - **`serde_json` 1.0.157 and `rusqlite` 0.44** replace versions with published
   security advisories.
+- **SQLite is part of the binary.** Every machine runs the same, patched
+  version instead of whatever its operating system ships.
 - **No reader holds the journal in memory.** Every command that needed the
   graph read all events, copied them and folded the copy: about 3 GB per
   process on a 1.3 GB journal, so parallel queries could exhaust the host.
