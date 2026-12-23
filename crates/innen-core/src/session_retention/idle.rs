@@ -54,24 +54,21 @@ pub(super) fn demote_self() -> bool {
 
 fn demote(pid: u32) -> bool {
     let pid = pid.to_string();
-    #[cfg(target_os = "macos")]
-    let ok = ["/usr/sbin/taskpolicy", "/usr/bin/taskpolicy", "taskpolicy"]
-        .iter()
-        .any(|program| {
-            Command::new(program)
-                .args(["-b", "-p", &pid])
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false)
-        });
-    #[cfg(target_os = "linux")]
-    let ok = Command::new("renice")
-        .args(["-n", "19", "-p", &pid])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let ok = false;
+    // `renice` reports the old and new priority on stdout, which carries this
+    // program's JSON: helpers run with their output captured.
+    let succeeds = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    let ok = if cfg!(target_os = "macos") {
+        ["/usr/sbin/taskpolicy", "/usr/bin/taskpolicy", "taskpolicy"]
+            .iter()
+            .any(|program| succeeds(program, &["-b", "-p", &pid]))
+    } else {
+        cfg!(target_os = "linux") && succeeds("renice", &["-n", "19", "-p", &pid])
+    };
     if !ok {
         eprintln!("warning: background-class demotion failed; sweep will back off on pressure");
     }

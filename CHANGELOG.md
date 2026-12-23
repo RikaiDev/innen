@@ -102,6 +102,8 @@
 
 ### Fixed
 
+- **On Linux the sweep's JSON started with a line from `renice`.** Helper
+  programs no longer share this program's standard output.
 - **An exchange node was written twice, and the second write dropped the
   answer.** Compaction upserted the same id again with only the first line of
   the response. There is one writer now, and a failed write refuses the
