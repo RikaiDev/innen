@@ -104,7 +104,7 @@ pub(super) fn assess_candidate_with_graph(
     candidate: &Candidate,
     hash_index: &HashIndex,
     assessment_index: &AssessmentIndex,
-    facts: Option<&super::activity::SharedFacts>,
+    facts: Option<&super::facts::SharedFacts>,
 ) -> Result<Assessment, Error> {
     let targets = candidate_targets(candidate);
     if !targets.iter().any(|target| target.exists()) {

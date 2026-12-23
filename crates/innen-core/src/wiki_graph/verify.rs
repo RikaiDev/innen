@@ -1,11 +1,11 @@
 //! Source reference verification for wiki pages and output markdown files.
 
-use crate::graph::materialize;
-use crate::journal::Journal;
+use crate::graph::{replay, Fields};
+use crate::journal::JournalError;
 use crate::wiki_graph::parse::{collect_markdown, field_error, parse_page, split_frontmatter};
 use crate::wiki_graph::projection::{absolute_local_path, unwrapped_ref};
 use crate::wiki_graph::types::{WikiGraphError, WikiPage};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -99,19 +99,7 @@ pub fn verify(
     }
 
     // Load journal to get existing artifacts for drift checking
-    let journal = Journal::open(&canonical_root)?;
-    let entries = journal.read_all()?;
-    let events: Vec<Value> = entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "op": entry.op,
-                "payload": entry.payload,
-                "observed_utc": entry.observed_utc,
-            })
-        })
-        .collect();
-    let graph = materialize(&events, None, true);
+    let graph = replay(&canonical_root, Fields::All, None, true).map_err(JournalError::from)?;
 
     let mut report = VerifyReport {
         pages_scanned: all_pages.len() as u64,

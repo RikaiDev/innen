@@ -7,6 +7,26 @@ use sha2::{Digest, Sha256};
 pub const SCHEMA_VERSION: &str = "innen/v1";
 pub const VOLATILE_NODE_EDGE: &[&str] = &["observed_utc"];
 
+/// [`sha256_hex`] of a file, read in blocks.
+pub fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut block = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut block)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&block[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     // digest 0.11 removed the LowerHex impl on outputs: encode manually.
     const HEX: &[u8; 16] = b"0123456789abcdef";

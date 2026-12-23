@@ -1,6 +1,7 @@
 //! Journal replay into a materialized graph snapshot, plus the shared URI shape rule.
 
 use super::adjacency::EdgeType;
+use super::replay::Fields;
 
 /// One asserted edge row. `retracted` rows are retained (never deleted).
 #[derive(Debug, Clone, PartialEq)]
@@ -183,38 +184,78 @@ pub fn materialize(
     materialize_stream(events.iter(), as_of, include_expired)
 }
 
-/// The same graph from any stream of borrowed events, in one pass. A sweep
-/// that already parsed the journal materializes from those values instead of
-/// reading and parsing the 1.3 GB file a second time.
+/// The same graph from any stream of borrowed events, in one pass.
 pub fn materialize_stream<'a>(
     events: impl IntoIterator<Item = &'a serde_json::Value>,
     as_of: Option<&str>,
     include_expired: bool,
 ) -> Materialized {
-    let mut nodes: std::collections::HashMap<String, serde_json::Value> =
-        std::collections::HashMap::new();
-    let mut edges: Vec<StoredEdge> = Vec::new();
+    let mut folder = Folder::new(Fields::All);
     for event in events {
-        let Some(op) = event.get("op").and_then(|v| v.as_str()) else {
+        let (Some(op), Some(payload)) = (
+            event.get("op").and_then(|v| v.as_str()),
+            event.get("payload"),
+        ) else {
             continue;
         };
-        let Some(payload) = event.get("payload").and_then(|v| v.as_object()) else {
-            continue;
+        folder.apply(
+            op,
+            payload,
+            event.get("observed_utc").and_then(|v| v.as_str()),
+        );
+    }
+    folder.finish(as_of, include_expired)
+}
+
+/// The fold behind every replay, fed one event at a time.
+pub(crate) struct Folder<'f> {
+    fields: Fields<'f>,
+    nodes: std::collections::HashMap<String, serde_json::Value>,
+    edges: Vec<StoredEdge>,
+}
+
+impl<'f> Folder<'f> {
+    pub(crate) fn new(fields: Fields<'f>) -> Self {
+        Self {
+            fields,
+            nodes: std::collections::HashMap::new(),
+            edges: Vec::new(),
+        }
+    }
+
+    pub(crate) fn finish(self, as_of: Option<&str>, include_expired: bool) -> Materialized {
+        Materialized {
+            nodes: self.nodes,
+            edges: filter_edges(self.edges, as_of, include_expired),
+        }
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        op: &str,
+        payload: &serde_json::Value,
+        env_observed: Option<&str>,
+    ) {
+        let Some(payload) = payload.as_object() else {
+            return;
         };
-        let env_observed = event.get("observed_utc").and_then(|v| v.as_str());
         match op {
             "node.upsert" => {
                 let Some(id) = payload.get("id").and_then(|v| v.as_str()) else {
-                    continue;
+                    return;
                 };
-                let entry = nodes
+                let entry = self
+                    .nodes
                     .entry(id.to_string())
                     .or_insert_with(|| serde_json::json!({"id": id}));
                 let Some(stored) = entry.as_object_mut() else {
                     *entry = serde_json::Value::Object(payload.clone());
-                    continue;
+                    return;
                 };
                 for (k, v) in payload {
+                    if !self.fields.keeps(k) {
+                        continue;
+                    }
                     if k == "observed_utc" {
                         let incoming = v.as_str();
                         let current = stored.get("observed_utc").and_then(|c| c.as_str());
@@ -231,7 +272,7 @@ pub fn materialize_stream<'a>(
                         stored.insert(k.clone(), v.clone());
                     }
                 }
-                if let Some(env) = env_observed {
+                if let Some(env) = env_observed.filter(|_| self.fields.keeps("observed_utc")) {
                     let keep = stored
                         .get("observed_utc")
                         .and_then(|v| v.as_str())
@@ -250,7 +291,7 @@ pub fn materialize_stream<'a>(
                     payload.get("to").and_then(|v| v.as_str()),
                     payload.get("type").and_then(|v| v.as_str()),
                 ) else {
-                    continue;
+                    return;
                 };
                 let edge: EdgeType = typ.parse().unwrap_or_else(|never| match never {});
                 let weight = payload
@@ -278,15 +319,15 @@ pub fn materialize_stream<'a>(
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 if !valid_from.is_empty() && !is_canonical_ts(&valid_from) {
-                    continue;
+                    return;
                 }
                 if valid_until.as_ref().is_some_and(|u| !is_canonical_ts(u)) {
-                    continue;
+                    return;
                 }
                 if !observed_utc.is_empty() && !is_canonical_ts(&observed_utc) {
-                    continue;
+                    return;
                 }
-                edges.push(StoredEdge {
+                self.edges.push(StoredEdge {
                     from: from.to_string(),
                     edge,
                     to: to.to_string(),
@@ -304,10 +345,10 @@ pub fn materialize_stream<'a>(
                     payload.get("to").and_then(|v| v.as_str()),
                     payload.get("type").and_then(|v| v.as_str()),
                 ) else {
-                    continue;
+                    return;
                 };
                 let edge: EdgeType = typ.parse().unwrap_or_else(|never| match never {});
-                for row in edges.iter_mut() {
+                for row in self.edges.iter_mut() {
                     if row.from == from && row.to == to && row.edge == edge {
                         row.retracted = true;
                     }
@@ -316,8 +357,6 @@ pub fn materialize_stream<'a>(
             _ => {}
         }
     }
-    let edges = filter_edges(edges, as_of, include_expired);
-    Materialized { nodes, edges }
 }
 
 /// URI shape, mirroring [`validate`](super::adjacency::validate): non-empty and

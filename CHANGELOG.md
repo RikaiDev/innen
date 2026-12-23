@@ -4,6 +4,54 @@
 
 ### Changed
 
+- **`innen retention sweep` decides the whole deletion itself.** It plans every
+  session before it removes anything: subagent sessions go before the session
+  that dispatched them, a session that dispatched others is always stored
+  first, and one kept child keeps its ancestors. A dry run, one run and many
+  small slices now act on the same sessions; classification used to follow the
+  store as the sweep emptied it. Nothing is purged unless a turn to resume from
+  was stored. Afterwards it checks that only planned sessions are gone, returns
+  freed pages of a shared store to the disk when no tool has it open, and
+  rebuilds the query index. The receipt (`v5`) reports `kept` reasons,
+  `unplanned_gone`, `upkeep` and `index`.
+- **`innen retention sweep` takes `--budget N`** like `innen ingest`. The
+  default is still everything.
+- **`innen harvest --backfill-exchanges` repairs packed archive pages** whose
+  session has no turn to resume from.
+- **Full-text search ignores case.** Requests are lowercased but the text was
+  indexed as written, so a body that says `Windows` was never found by its
+  words. Run `innen index rebuild` once after upgrading; an older index stays
+  readable until then.
+- **A node that holds the complete request is a candidate again** when a named
+  entity appears only in its body. The request used to fall back to per-term
+  matches and list nodes that share a single word with it.
+- **`serde_json` 1.0.157 and `rusqlite` 0.44** replace versions with published
+  security advisories.
+- **No reader holds the journal in memory.** Every command that needed the
+  graph read all events, copied them and folded the copy: about 3 GB per
+  process on a 1.3 GB journal, so parallel queries could exhaust the host.
+  Commands now fold the journal line by line and keep only the fields they
+  read; `innen index rebuild` and `query --view hits` read full nodes back one
+  at a time. The parsed-journal cache file is gone. `status`, `project`,
+  `timeline` and `doctor` take no lock and change nothing.
+- **Concurrent queries share the index** through a read-only open instead of
+  losing it to an exclusive lock. An index left open by a dead process is
+  repaired once. A query without a usable index refuses to replay a journal
+  over 64 MiB and names `innen index rebuild` instead.
+- **A purged conversation can be resumed.** `innen resume <id>` rebuilds a
+  bounded context (about 24,000 characters) from the journal when no native
+  store holds the session: the opening request, the closing five turns, then
+  earlier turns newest first. Without an id, the project's purged
+  conversations are listed next to the native candidates.
+- **Exchange nodes stand on their own.** The closing five turns keep every
+  answer text up to 6,000 characters each; earlier ones keep 1,500. A long
+  text loses its middle instead of its end, where the state and the next step
+  are. Store part wrappers and harness turns no longer use up that space.
+- **A dispatch is recognised by its repeated prompt, not by message count.**
+  An opencode session is dispatch noise when it has a parent, or when its only
+  prompt opens like that of at least two other sessions. The old rule (five
+  messages or fewer) purged short questions a person had asked and kept long
+  worker runs.
 - **The sweep is time-sliced, and the budget is the slice's total work.**
   `innen ingest` now takes `--budget N` (default 40; `0` means all). Each
   invocation processes at most N sessions IN TOTAL — the dispatch queue and the
@@ -54,6 +102,13 @@
 
 ### Fixed
 
+- **An exchange node was written twice, and the second write dropped the
+  answer.** Compaction upserted the same id again with only the first line of
+  the response. There is one writer now, and a failed write refuses the
+  compaction, so the native session is kept.
+- **A dashed project directory was recorded with slashes** (`my-app` became
+  `my/app`), so its conversations never matched the project. The path now
+  comes from the transcript's own `cwd`.
 - **The background-class demotion never ran: `taskpolicy` was hardcoded to
   `/usr/bin/taskpolicy`, but macOS ships it at `/usr/sbin/taskpolicy`.** Every
   prior sweep ran at full priority (measured 2026-12-15: 15 minutes at

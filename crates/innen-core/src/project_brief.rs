@@ -5,8 +5,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::config::{load, CliOverrides};
-use crate::graph::{materialize, EdgeType};
-use crate::journal::Journal;
+use crate::graph::{replay_with_log, EdgeType, Fields};
 
 pub fn is_terminal(status: &str) -> bool {
     matches!(
@@ -34,9 +33,6 @@ pub fn list(root: &Path, options: &TaskOptions<'_>) -> Result<Value, String> {
                 "knowledge journal unavailable; supply --root <knowledge-base>".into()
             }));
     }
-    let entries = Journal::open(root)
-        .and_then(|j| j.read_all())
-        .map_err(|e| e.to_string())?;
     let config = load(root, &CliOverrides::default()).0;
     let harvest_report = crate::harvest::check(root, &config);
     let (harvest_pending, harvest_skipped) = harvest_report
@@ -45,16 +41,22 @@ pub fn list(root: &Path, options: &TaskOptions<'_>) -> Result<Value, String> {
         .fold((0usize, 0usize), |(pending, skipped), tap| {
             (pending + tap.new_files.len(), skipped + tap.skipped.len())
         });
-    let events: Vec<Value> = entries
-        .iter()
-        .map(|e| {
-            json!({
-                "op": e.op, "payload": e.payload, "observed_utc": e.observed_utc
-            })
-        })
-        .collect();
     let now = crate::journal::observed_utc_now();
-    let graph = materialize(&events, Some(&now), false);
+    let fields = [
+        "type",
+        "label",
+        "path",
+        "status",
+        "next_action",
+        "blockers",
+        "blocker",
+        "observed_utc",
+    ];
+    let (graph, log) = replay_with_log(root, Fields::Only(&fields), Some(&now), false)
+        .map_err(|e| e.to_string())?;
+    let full_node = |id: &str| -> Result<Value, String> {
+        Ok(log.node(id).map_err(|e| e.to_string())?.unwrap_or_default())
+    };
     let project = options
         .project
         .map(|input| crate::graph::resolve_project_id(&graph, input))
@@ -177,25 +179,28 @@ pub fn list(root: &Path, options: &TaskOptions<'_>) -> Result<Value, String> {
                     chosen_edges.push(json!({"from":edge.from,"to":edge.to,"type":edge.edge.to_string(),"provenance":edge.provenance,"observed_utc":edge.observed_utc}));
                 }
             }
-            let nodes: Vec<_> = ids
-                .into_iter()
+            let nodes = ids
+                .iter()
+                .filter(|id| graph.nodes.contains_key(*id))
                 .take(128)
-                .filter_map(|id| graph.nodes.get(&id).map(|n| json!({"id":id,"node":n})))
-                .collect();
+                .map(|id| Ok(json!({"id": id, "node": full_node(id)?})))
+                .collect::<Result<Vec<_>, String>>()?;
             out["evidence_nodes"] = json!(nodes);
             out["evidence_edges"] = json!(chosen_edges);
             out["evidence_boundary"] = json!("bounded project/task provenance closure; edges are evidence routes, not ownership proof");
         }
-        out["tasks"] = Value::Array(selected.into_iter().map(|mut task| {
-            let id = text(&task,"id").to_string();
-            task["node"] = graph.nodes[&id].clone();
-            task["history"] = Value::Array(entries.iter().enumerate().filter(|(_,e)|
-                (e.op == "node.upsert" && text(&e.payload,"id") == id) ||
-                (matches!(e.op.as_str(),"edge.assert"|"edge.retract") &&
-                 (text(&e.payload,"from") == id || text(&e.payload,"to") == id)))
-                .map(|(i,e)| json!({"line":i+1,"event":e.id,"at":e.observed_utc,"op":e.op,"payload":e.payload})).collect());
-            task
-        }).collect());
+        let ids: Vec<String> = selected
+            .iter()
+            .map(|task| text(task, "id").to_string())
+            .collect();
+        let mut histories =
+            crate::journal::node_histories(root, &ids).map_err(|e| e.to_string())?;
+        let mut tasks = selected;
+        for (task, id) in tasks.iter_mut().zip(&ids) {
+            task["node"] = full_node(id)?;
+            task["history"] = Value::Array(histories.remove(id).unwrap_or_default());
+        }
+        out["tasks"] = Value::Array(tasks);
     } else {
         out["fields"] = json!([
             "id",

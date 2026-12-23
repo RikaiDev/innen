@@ -87,6 +87,9 @@ struct SweepArgs {
     /// Perform deletion. Without this flag the command reports eligible totals.
     #[arg(long)]
     execute: bool,
+    /// Process at most this many sessions this invocation (0 = all).
+    #[arg(long, default_value_t = 0)]
+    budget: usize,
     /// Include per-session outcomes. Default output is a bounded summary.
     #[arg(long)]
     details: bool,
@@ -164,7 +167,7 @@ pub(super) fn cmd_retention(root: &std::path::Path, format: &str, args: &Retenti
                     source,
                     args.source_root.as_deref(),
                     args.execute,
-                    None,
+                    (args.budget > 0).then_some(args.budget),
                 )
                 .and_then(|receipt| {
                     let value = if args.details {
@@ -175,9 +178,16 @@ pub(super) fn cmd_retention(root: &std::path::Path, format: &str, args: &Retenti
                             "total": receipt.total,
                             "eligible": receipt.eligible,
                             "compactable": receipt.compactable,
+                            "dispatch_noise": receipt.dispatch_noise,
+                            "kept": receipt.kept,
                             "blocked": receipt.blocked,
                             "compacted": receipt.compacted,
                             "removed": receipt.removed,
+                            "aggregate_purged": receipt.aggregate_purged,
+                            "remaining": receipt.remaining,
+                            "unplanned_gone": receipt.unplanned_gone,
+                            "upkeep": receipt.upkeep,
+                            "index": receipt.index,
                             "failed": receipt.failed,
                             "native_bytes_removed": receipt.native_bytes_removed,
                             "compact_bytes_written": receipt.compact_bytes_written,

@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use crate::graph::materialize;
-use crate::journal::Journal;
+use crate::graph::{Fields, Folder};
+use crate::journal::JournalEntry;
 
 pub struct StatusReport {
     pub nodes: u64,
@@ -12,37 +12,19 @@ pub struct StatusReport {
     pub artifacts: u64,
 }
 
-/// Materialize + journal line count; artifacts = artifact-type nodes.
-pub fn status(root: &Path) -> StatusReport {
-    let Ok(journal) = Journal::open(root) else {
-        return StatusReport {
-            nodes: 0,
-            edges: 0,
-            events: 0,
-            artifacts: 0,
-        };
-    };
-    let Ok(entries) = journal.read_all() else {
-        return StatusReport {
-            nodes: 0,
-            edges: 0,
-            events: 0,
-            artifacts: 0,
-        };
-    };
-    let events_n = entries.len() as u64;
-    let events: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|e| {
-            serde_json::json!({
-                "op": e.op,
-                "payload": e.payload,
-                "observed_utc": e.observed_utc,
-            })
-        })
-        .collect();
-    let materialized = materialize(&events, None, true);
-    let artifacts = materialized
+/// Graph and journal counts; artifacts = artifact-type nodes.
+pub fn status(root: &Path) -> std::io::Result<StatusReport> {
+    let mut events = 0;
+    let mut folder = Folder::new(Fields::Only(&["type"]));
+    crate::journal::for_each_line(root, |line| {
+        if let Ok(entry) = serde_json::from_slice::<JournalEntry>(line.bytes) {
+            events += 1;
+            folder.apply(&entry.op, &entry.payload, Some(&entry.observed_utc));
+        }
+        Ok::<(), std::io::Error>(())
+    })?;
+    let graph = folder.finish(None, true);
+    let artifacts = graph
         .nodes
         .values()
         .filter(|n| {
@@ -51,10 +33,10 @@ pub fn status(root: &Path) -> StatusReport {
                 .is_some_and(|t| t.eq_ignore_ascii_case("artifact"))
         })
         .count() as u64;
-    StatusReport {
-        nodes: materialized.nodes.len() as u64,
-        edges: materialized.edges.len() as u64,
-        events: events_n,
+    Ok(StatusReport {
+        nodes: graph.nodes.len() as u64,
+        edges: graph.edges.len() as u64,
+        events,
         artifacts,
-    }
+    })
 }

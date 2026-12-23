@@ -1,6 +1,6 @@
 //! Shared tantivy schema + CJK tokenizer.
 //!
-//! [`schema`] defines the `body` TEXT field indexed with the `"innen-cjk"`
+//! [`schema`] defines the `body` TEXT field indexed with the [`INNEN_CJK`]
 //! tokenizer and the `id` STORED field. [`ensure_tokenizer`] registers the
 //! analyzer on an [`tantivy::Index`]'s tokenizer manager; call it once at
 //! index build before indexing — the same `Index` then serves searching
@@ -15,16 +15,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tantivy::schema::{Schema, TextFieldIndexing, TextOptions, STORED};
-use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
+use tantivy::tokenizer::{LowerCaser, TextAnalyzer, Token, TokenStream, Tokenizer};
 use tantivy::{doc, Index};
 
-use crate::graph::materialize;
+use crate::graph::{replay_with_log, Fields};
 use crate::journal::Journal;
 
 /// Tokenizer name referenced by the `body` field's indexing options.
-pub const INNEN_CJK: &str = "innen-cjk";
+pub const INNEN_CJK: &str = "innen-cjk-lower";
+/// The analyzer of indexes built before case was folded. Such an index names
+/// it in its own schema and stays readable until the next build replaces it.
+const INNEN_CJK_CASED: &str = "innen-cjk";
 
-/// jieba-backed tantivy tokenizer behind the `"innen-cjk"` analyzer.
+/// jieba-backed tantivy tokenizer behind the [`INNEN_CJK`] analyzer.
 ///
 /// `Clone` is cheap (shared `Arc` over the loaded dict); `tokenize` uses
 /// [`jieba_rs::TokenizeMode::Search`] so CJK queries match sub-word grams
@@ -114,7 +117,7 @@ impl TokenStream for JiebaTokenStream {
     }
 }
 
-/// Shared schema: `body` TEXT indexed with `"innen-cjk"`, `id` STORED
+/// Shared schema: `body` TEXT indexed with [`INNEN_CJK`], `id` STORED
 /// (retrieved from hits, never queried directly; id lookup is the
 /// substring seed in [`crate::query`]).
 pub fn schema() -> Schema {
@@ -126,12 +129,17 @@ pub fn schema() -> Schema {
     builder.build()
 }
 
-/// Register (idempotent) the `"innen-cjk"` analyzer on `index`.
+/// Register (idempotent) the [`INNEN_CJK`] analyzer on `index`.
 /// Call once at index build before indexing; searching reuses the same manager.
 pub fn ensure_tokenizer(index: &tantivy::Index) {
+    let jieba = JiebaTokenizer::new();
+    let folded = TextAnalyzer::builder(jieba.clone())
+        .filter(LowerCaser)
+        .build();
+    index.tokenizers().register(INNEN_CJK, folded);
     index
         .tokenizers()
-        .register(INNEN_CJK, TextAnalyzer::from(JiebaTokenizer::new()));
+        .register(INNEN_CJK_CASED, TextAnalyzer::from(jieba));
 }
 
 /// Derived index layout under `<root>/.innen/`:
@@ -328,36 +336,33 @@ pub fn node_searchable_text(node: &serde_json::Value) -> String {
 pub fn build(root: &Path) -> Result<(), IndexError> {
     std::fs::create_dir_all(root.join(".innen"))?;
 
-    let journal = Journal::open(root)?;
-    let entries = journal.read_all()?;
-    let events: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|e| {
-            serde_json::json!({
-                "op": e.op,
-                "payload": e.payload,
-                "observed_utc": e.observed_utc,
-            })
-        })
-        .collect();
-    let materialized = materialize(&events, None, true);
+    // Opening quarantines corrupt lines, so the build covers a clean journal.
+    Journal::open(root)?;
+    // Edges are held; nodes are read back one at a time as they are written.
+    let (graph, nodes) = replay_with_log(root, Fields::Only(&[]), None, true)?;
+    let ids = nodes.ids();
+    let read_node = |id: &str| -> std::io::Result<serde_json::Value> {
+        Ok(nodes.node(id)?.unwrap_or_default())
+    };
 
     // --- redb (nodes + edges only), written to a temp file and renamed.
     let redb_tmp = root.join(".innen").join("index.redb.tmp");
     let _ = std::fs::remove_file(&redb_tmp);
-    let db = redb::Database::create(&redb_tmp)?;
+    let db = redb::Builder::new()
+        .set_cache_size(QUERY_CACHE_BYTES)
+        .create(&redb_tmp)?;
     {
         let txn = db.begin_write()?;
         {
             let mut table = txn.open_table(NODES)?;
-            for (id, node) in &materialized.nodes {
-                let raw = serde_json::to_string(node).expect("node serializes");
-                table.insert(id.as_str(), raw.as_str())?;
+            for id in &ids {
+                let raw = read_node(id)?.to_string();
+                table.insert(*id, raw.as_str())?;
             }
         }
         {
             let mut grouped: BTreeMap<(String, String), Vec<serde_json::Value>> = BTreeMap::new();
-            for edge in &materialized.edges {
+            for edge in &graph.edges {
                 grouped
                     .entry((edge.edge.to_string(), edge.from.clone()))
                     .or_default()
@@ -467,10 +472,8 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
         }
 
         let mut out = std::io::BufWriter::new(std::fs::File::create(&identity_tmp)?);
-        let mut ids: Vec<&String> = materialized.nodes.keys().collect();
-        ids.sort();
-        for id in ids {
-            let node = &materialized.nodes[id];
+        for id in &ids {
+            let node = &read_node(id)?;
             let identity_parts: Vec<&str> = [
                 "label",
                 "name",
@@ -527,7 +530,7 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
     {
         use std::io::Write as _;
         let sanitize = |s: String| s.replace(['\t', '\n', '\r'], " ");
-        let mut sorted: Vec<&crate::graph::StoredEdge> = materialized.edges.iter().collect();
+        let mut sorted: Vec<&crate::graph::StoredEdge> = graph.edges.iter().collect();
         sorted.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
         let mut out = std::io::BufWriter::new(std::fs::File::create(&edges_tmp)?);
         for edge in sorted {
@@ -558,14 +561,13 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
     // byte length alone cannot see. Per-QUERY staleness stays on the cheap
     // byte length; content verification is the doctor's offline job.
     let journal_len = journal_file_len(root);
-    let journal_sha256 = std::fs::read(root.join(".innen").join("journal.jsonl"))
-        .map(|bytes| crate::ids::sha256_hex(&bytes))
+    let journal_sha256 = crate::ids::sha256_file(&crate::journal::journal_file(root))
         .unwrap_or_else(|_| crate::ids::sha256_hex(&[]));
     let meta = serde_json::json!({
         "journal_len": journal_len,
         "journal_sha256": journal_sha256,
         "built_at_utc": crate::journal::observed_utc_now(),
-        "node_count": materialized.nodes.len(),
+        "node_count": ids.len(),
     });
     let meta_tmp = root.join(".innen").join("index.meta.json.tmp");
     std::fs::write(&meta_tmp, serde_json::to_vec(&meta)?)?;
@@ -582,14 +584,11 @@ pub fn build(root: &Path) -> Result<(), IndexError> {
     ensure_tokenizer(&index);
     {
         let mut writer = index.writer(15_000_000)?;
-        let mut ids: Vec<&String> = materialized.nodes.keys().collect();
-        ids.sort();
-        for id in ids {
-            let node = &materialized.nodes[id];
-            let text = node_searchable_text(node);
+        for id in &ids {
+            let text = node_searchable_text(&read_node(id)?);
             writer.add_document(doc!(
                 body_field => text,
-                id_field => id.clone(),
+                id_field => *id,
             ))?;
         }
         writer.commit()?;
@@ -633,6 +632,16 @@ pub fn rebuild(root: &Path) -> Result<(), IndexError> {
         Err(e) => return Err(e.into()),
     }
     build(root)
+}
+
+/// The full-text index on disk, when it covers the journal as it is now.
+pub(crate) fn fresh_fts(root: &Path) -> Option<Index> {
+    if DerivedMeta::read(root)?.journal_len != journal_file_len(root) {
+        return None;
+    }
+    let fts = Index::open_in_dir(fts_path(root)).ok()?;
+    ensure_tokenizer(&fts);
+    Some(fts)
 }
 
 /// The journal's current byte length (0 when the journal is absent — a
@@ -681,15 +690,56 @@ impl DerivedMeta {
 /// The query pipeline touches a bounded candidate set, so a full-graph
 /// parse is pure waste; a cold point read costs a few B-tree pages.
 pub struct NodeView {
-    db: redb::Database,
+    db: redb::ReadOnlyDatabase,
     cache: std::sync::Mutex<
         std::collections::HashMap<String, Option<std::sync::Arc<serde_json::Value>>>,
     >,
 }
 
+/// A query point-reads a bounded candidate set; redb's default is 1 GiB.
+/// A build is bounded the same way.
+const QUERY_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How long a query waits for another process to finish repairing the index.
+const REPAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Open the index for reading, shared with every other query.
+///
+/// A writable open takes an exclusive lock, so concurrent queries lost the
+/// index. It also marks the file as needing repair until a clean close, which
+/// a killed or exiting process never does, and a read-only open refuses such
+/// a file. One process then repairs it with a single writable open and close;
+/// the others wait. Read-only opens never set the mark again.
+fn open_shared(path: &Path) -> Option<redb::ReadOnlyDatabase> {
+    let deadline = std::time::Instant::now() + REPAIR_WAIT;
+    let mut builder = redb::Builder::new();
+    builder.set_cache_size(QUERY_CACHE_BYTES);
+    let mut repaired = false;
+    loop {
+        match builder.open_read_only(path) {
+            Ok(db) => return Some(db),
+            Err(redb::DatabaseError::RepairAborted) if !repaired => match builder.open(path) {
+                Ok(db) => {
+                    drop(db);
+                    repaired = true;
+                    continue;
+                }
+                Err(redb::DatabaseError::DatabaseAlreadyOpen) => {}
+                Err(_) => return None,
+            },
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) => {}
+            Err(_) => return None,
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 impl NodeView {
     fn open(root: &Path) -> Option<NodeView> {
-        let db = redb::Database::open(redb_path(root)).ok()?;
+        let db = open_shared(&redb_path(root))?;
         Some(NodeView {
             db,
             cache: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -953,10 +1003,95 @@ pub fn query_graph_cached(root: &Path) -> Option<std::sync::Arc<LazyGraph>> {
     Some(graph)
 }
 
+/// The largest journal a query may replay in memory. A replay costs more than
+/// twice the journal's size, and queries run concurrently.
+const REPLAY_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuse a replay that could exhaust the host; the index is the way in.
+pub(crate) fn check_replay_size(root: &Path) -> Result<(), String> {
+    check_replay_len(journal_file_len(root))
+}
+
+fn check_replay_len(len: u64) -> Result<(), String> {
+    if len <= REPLAY_LIMIT_BYTES {
+        return Ok(());
+    }
+    Err(format!(
+        "query index unavailable and the journal ({} MiB) is too large to replay in memory; \
+         run one `innen index rebuild` while the machine is idle, then retry",
+        len >> 20
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// Requests are lowercased, so text that was indexed as written was only
+    /// found when it happened to be lowercase already.
+    #[test]
+    fn full_text_search_ignores_case() {
+        let index = Index::create_in_ram(schema());
+        ensure_tokenizer(&index);
+        let body = index.schema().get_field("body").unwrap();
+        let mut writer = index.writer(15_000_000).unwrap();
+        writer
+            .add_document(doc!(body => "VPN 連線 Timeout"))
+            .unwrap();
+        writer.commit().unwrap();
+        let parser = tantivy::query::QueryParser::for_index(&index, vec![body]);
+        let searcher = index.reader().unwrap().searcher();
+        for text in ["vpn", "VPN", "timeout", "連線"] {
+            let query = parser.parse_query(text).unwrap();
+            let hits = searcher.search(&query, &tantivy::collector::Count).unwrap();
+            assert_eq!(hits, 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn concurrent_queries_share_the_index() {
+        let root = fixture_root();
+        build(root.path()).expect("build");
+        let first = NodeView::open(root.path()).expect("first reader");
+        let second = NodeView::open(root.path()).expect("second reader while the first is open");
+        assert!(first.get("t:1").is_some());
+        assert!(second.get("t:2").is_some());
+    }
+
+    #[test]
+    fn an_index_left_open_by_a_dead_process_is_repaired_for_all_readers() {
+        let root = fixture_root();
+        build(root.path()).expect("build");
+        // The bytes of a database that is still open for writing are what a
+        // killed process leaves behind.
+        let path = redb_path(root.path());
+        let writer = redb::Database::open(&path).expect("writable open");
+        let dirty = std::fs::read(&path).expect("read dirty bytes");
+        drop(writer);
+        std::fs::write(&path, dirty).expect("leave the file dirty");
+        assert!(matches!(
+            redb::ReadOnlyDatabase::open(&path),
+            Err(redb::DatabaseError::RepairAborted)
+        ));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let view = NodeView::open(root.path()).expect("reader");
+                    assert!(view.get("t:1").is_some());
+                });
+            }
+        });
+        assert!(redb::ReadOnlyDatabase::open(&path).is_ok(), "left clean");
+    }
+
+    #[test]
+    fn a_large_journal_is_never_replayed_for_a_query() {
+        assert!(check_replay_len(REPLAY_LIMIT_BYTES).is_ok());
+        let error = check_replay_len(1_331_971_775).unwrap_err();
+        assert!(error.contains("innen index rebuild"), "{error}");
+    }
 
     use crate::journal::Journal;
     use crate::query::{query, QueryParams};

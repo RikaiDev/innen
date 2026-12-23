@@ -7,6 +7,8 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::conversation::NOT_FOUND;
+
 use super::{
     default_stores, err, mcode_runtime_db, mcode_session_dir_suffix, session_tables, sqlite,
     Located, ReadError, Source,
@@ -224,7 +226,7 @@ pub fn locate(root: Option<&Path>, source: &str, id: &str) -> Result<Located, Re
         }
     }
     match found.len() {
-        0 => Err(ReadError(format!("conversation not found: {id} (source {source}); use --source <tool> --source-root <store> for relocated data; no ingest required"))),
+        0 => Err(ReadError(format!("{NOT_FOUND}{id} (source {source}); use --source <tool> --source-root <store> for relocated data; no ingest required"))),
         1 => Ok(found.remove(0)),
         _ => Err(ReadError(format!("ambiguous conversation: {id}; select --source and --source-root from: {}", found.iter().map(|f| format!("{:?}:{}", f.source, f.path.display())).collect::<Vec<_>>().join(", ")))),
     }

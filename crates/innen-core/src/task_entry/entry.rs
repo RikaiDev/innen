@@ -6,38 +6,34 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{json, Value};
-use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
-use tantivy::schema::Value as _;
-use tantivy::{doc, Index, TantivyDocument};
 
-use crate::graph::materialize;
-use crate::index::{ensure_tokenizer, schema};
+use crate::graph::{replay, Fields};
 use crate::journal::observed_utc_now;
 
 use super::admission::{
-    has_entity_anchor, literal_candidate_scores_map, literal_candidate_scores_scan,
+    has_all_search_terms, has_entity_anchor, literal_candidate_scores_map,
+    literal_candidate_scores_scan,
 };
 use super::budget::fit_to_budget;
 use super::compress::{
-    clip_label, constraint_ids, drop_accounted_terms, fold_ranked, prune_candidates,
-    term_weights_map, weights_from_df,
+    constraint_ids, drop_accounted_terms, fold_ranked, prune_candidates, term_weights_map,
+    weights_from_df,
 };
 use super::expansion::evidence_argv;
-use super::fallback::{
-    per_term_candidates_map, per_term_candidates_scan, FALLBACK_CANDIDATE_LIMIT,
-};
-use super::node_identity::{node_kind, node_searchable_text, node_text, NodeSource};
+use super::fallback::{per_term_candidates_map, per_term_candidates_scan};
+use super::fts::{fts_scores, ram_index};
+use super::node_identity::NodeSource;
+use super::output::Selected;
 use super::query_terms::{
     extract_constraint_cues, extract_operation_cue, extract_query_terms, has_asset_edit_intent,
-    sanitize_for_tantivy,
 };
+use super::resolution::Findings;
 use super::traversal::{best_scored_focus, traverse_candidates};
 use super::types::TaskEntryOptions;
 
 /// Phase timing for the retrieval pipeline, printed when INNEN_TIMING is
 /// set: the receipt behind the 500 ms acceptance.
-fn timed<R>(label: &str, run: impl FnOnce() -> R) -> R {
+pub(super) fn timed<R>(label: &str, run: impl FnOnce() -> R) -> R {
     let started = std::time::Instant::now();
     let out = run();
     if std::env::var("INNEN_TIMING").is_ok() {
@@ -70,12 +66,10 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     let legacy: Option<crate::graph::Materialized> = if persistent.is_some() {
         None
     } else {
-        // The parsed journal events are cached against the journal's own
-        // state: the expensive read-and-parse runs only when the journal
-        // changes, and the materialize keeps its own as_of semantics.
-        let events: Vec<Value> = crate::session_retention::load_journal_events_cached(root)
+        crate::index::check_replay_size(root)?;
+        let graph = replay(root, Fields::All, Some(&as_of), options.include_expired)
             .map_err(|e| e.to_string())?;
-        Some(materialize(&events, Some(&as_of), options.include_expired))
+        Some(graph)
     };
     // Node payloads by id: the replay path reads its materialized map; the
     // persistent path point-reads redb through a memoized view.
@@ -98,38 +92,12 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
     };
 
     // Tantivy over the query graph: the persistent on-disk index when it
-    // exists, otherwise the legacy in-RAM build with the CJK tokenizer.
-    let index_schema = schema();
-    let body_field = index_schema.get_field("body").expect("schema defines body");
-    let id_field = index_schema.get_field("id").expect("schema defines id");
-    let index: Index = match (&persistent, &legacy) {
+    // exists, otherwise an in-RAM build with the CJK tokenizer.
+    let index = match (&persistent, &legacy) {
         (Some(pg), _) => pg.fts.clone(),
-        (None, Some(graph)) => {
-            let ram = Index::create_in_ram(index_schema);
-            ensure_tokenizer(&ram);
-            {
-                let mut writer = ram.writer(15_000_000).map_err(|e| e.to_string())?;
-                let mut ids: Vec<&String> = graph.nodes.keys().collect();
-                ids.sort();
-                for id in ids {
-                    let node = &graph.nodes[id];
-                    let text = node_searchable_text(node);
-                    writer
-                        .add_document(doc!(
-                            body_field => text,
-                            id_field => id.clone(),
-                        ))
-                        .map_err(|e| e.to_string())?;
-                }
-                writer.commit().map_err(|e| e.to_string())?;
-            }
-            ram
-        }
+        (None, Some(graph)) => ram_index(&graph.nodes)?,
         (None, None) => unreachable!("one of the two query paths always supplies the graph"),
     };
-
-    let reader = index.reader().map_err(|e| e.to_string())?;
-    let searcher = timed("reader+searcher", || reader.searcher());
 
     // 3. Search seeds: Tantivy FTS + literal substring
     let terms = extract_query_terms(&options.q);
@@ -150,77 +118,11 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         .copied()
         .filter(|term| term.chars().all(|c| c.is_ascii_alphanumeric()))
         .collect();
-    let mut fts_scores: BTreeMap<String, f64> = BTreeMap::new();
-
-    if !options.q.trim().is_empty() {
-        let mut parser = QueryParser::for_index(&index, vec![body_field]);
-        // Conjunction by default: every query term must match the document's
-        // TOKENS (the jieba segmentation), not its raw bytes. This is what
-        // makes an agent's paraphrase recallable - '白畫面' vs the archived
-        // '畫面變全白' share their tokens even though the substring gate
-        // rejected the rewording.
-        parser.set_conjunction_by_default();
-        let sanitized = sanitize_for_tantivy(&options.q);
-        let query_text = if !terms.is_empty() {
-            terms.join(" ")
-        } else {
-            sanitized
-        };
-        // Tokenize the query with the index's own analyzer BEFORE parsing:
-        // jieba splits a CJK term into words (白畫面 → 白 + 畫面), and the
-        // tokens are searched as separate conjunctive terms. Fed to the
-        // parser whole, a multi-word CJK term becomes a PHRASE query that
-        // demands the words adjacent - the paraphrase (畫面變全白) fails it
-        // even though every word is present. Word-level conjunction is the
-        // paraphrase tolerance.
-        let mut tokenizer = index
-            .tokenizer_for_field(body_field)
-            .map_err(|e| e.to_string())?;
-        let mut query_tokens: Vec<String> = Vec::new();
-        {
-            let mut token_stream = tokenizer.token_stream(&query_text);
-            while token_stream.advance() {
-                let text = token_stream.token().text.clone();
-                if !text.trim().is_empty() {
-                    query_tokens.push(text);
-                }
-            }
-        }
-        // CJK compounds jieba does not know (白畫面) stay whole and miss a
-        // rewording (畫面變全白) — an OR-of-bigrams query expansion fixed
-        // that recall (+6pt @5) but made the query a 21-84 s disjunction
-        // (measured over 50 intents). The concept-level fix is the
-        // local-ONNX embedder (JEV line), not bigger query trees; the
-        // word-order paraphrases the tokenizer DOES split remain recallable
-        // through the conjunction below.
-
-        if std::env::var("INNEN_TIMING").is_ok() {
-            eprintln!("timing: fts query_text = {query_text:?}");
-        }
-        if let Ok(parsed) = timed("fts parse", || parser.parse_query(&query_text)) {
-            if let Ok(top) = timed("fts search", || {
-                searcher.search(&parsed, &TopDocs::with_limit(100).order_by_score())
-            }) {
-                let mut scored: Vec<(String, f32)> = Vec::new();
-                for (bm25, addr) in top {
-                    if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
-                        if let Some(id) = doc.get_first(id_field).and_then(|v| v.as_str()) {
-                            scored.push((id.to_string(), bm25));
-                        }
-                    }
-                }
-                let max = scored.iter().map(|(_, s)| *s).fold(0.0_f32, f32::max);
-                for (id, bm25) in scored {
-                    let norm = if max == 0.0 {
-                        0.0
-                    } else {
-                        (f64::from(bm25) / f64::from(max)).clamp(0.0, 1.0)
-                    };
-                    fts_scores.insert(id, norm);
-                }
-            }
-        }
-    }
+    let fts_scores = if options.q.trim().is_empty() {
+        BTreeMap::new()
+    } else {
+        fts_scores(&index, &options.q, &terms)?
+    };
 
     // 4. Literal substring matching on identity fields. FTS is broad by
     // design: a single generic identity term is noise, while a conjunctive
@@ -238,11 +140,13 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
             let Some(node) = hit_nodes.get(id) else {
                 continue;
             };
-            // The AND-token search already required every query term to
-            // match this document's tokens - a paraphrase-tolerant form of
-            // the old all-terms substring gate (which rejected rewordings).
-            // The named-entity anchor still guards cross-entity pollution.
-            let admitted = entity_terms.is_empty() || has_entity_anchor(node, &entity_terms);
+            // The AND-token search already required every query term to match
+            // this document's tokens, which tolerates a paraphrase. A named
+            // entity must also be the node's own identity, unless the node's
+            // text literally holds the complete request.
+            let admitted = entity_terms.is_empty()
+                || has_entity_anchor(node, &entity_terms)
+                || has_all_search_terms(node, &identity_terms);
             if admitted {
                 candidate_scores.insert(id.clone(), (*fts_score, "fts_identity_match".to_string()));
             }
@@ -387,55 +291,16 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         None
     };
 
-    let resolution: &'static str = if ranked_candidates.is_empty() {
-        missing_evidence
-            .push("No matching entities or assets found in knowledge base for query".to_string());
-        "missing"
-    } else if partial {
-        missing_evidence.push(format!(
-            "The whole request matched nothing; showing per-term matches{}{}",
-            if fallback_truncated {
-                format!(" (best {FALLBACK_CANDIDATE_LIMIT} only)")
-            } else {
-                String::new()
-            },
-            if unmatched_terms.is_empty() {
-                String::new()
-            } else {
-                format!(". No match for: {}", unmatched_terms.join(", "))
-            }
-        ));
-        "partial"
-    } else if is_asset_edit {
-        // Asset-edit intent: require editable vector baseline and authority
-        if approved_candidates.len() > 1 {
-            missing_evidence.push(
-                "Multiple approved baseline candidates found; selection is ambiguous".to_string(),
-            );
-            "ambiguous"
-        } else if baseline.is_none() {
-            missing_evidence
-                .push("No approved editable baseline found for candidate asset(s)".to_string());
-            missing_evidence
-                .push("No vector master or approval source recorded in knowledge base".to_string());
-            if linked_projects.is_empty() {
-                missing_evidence.push("No authoritative project or brand ownership link recorded for candidate asset(s)".to_string());
-            }
-            "missing"
-        } else if linked_projects.len() > 1 {
-            "ambiguous"
-        } else {
-            "ready"
-        }
-    } else {
-        // General knowledge query: retrieved context is useful, but it does
-        // not establish task completeness or authorization.
-        if linked_projects.len() > 1 {
-            "ambiguous"
-        } else {
-            "retrieved"
-        }
-    };
+    let resolution = Findings {
+        matched: !ranked_candidates.is_empty(),
+        partial,
+        fallback_truncated,
+        unmatched_terms: &unmatched_terms,
+        is_asset_edit,
+        approved: approved_candidates.len(),
+        projects: linked_projects.len(),
+    }
+    .resolve(&mut missing_evidence);
 
     let operation = extract_operation_cue(&options.q);
     let constraints_cues = extract_constraint_cues(&options.q);
@@ -501,84 +366,16 @@ pub fn task_entry(root: &Path, options: &TaskEntryOptions) -> Result<Value, Stri
         }
     }
 
+    let view = Selected {
+        nodes: &nodes_src,
+        shown_label: &shown_label,
+        status: &candidate_status_map,
+    };
     if is_evidence_view {
-        // The evidence view shows raw journal history (the source of truth),
-        // loaded on demand: a context query on the persistent path never
-        // pays for it, and the loader caches against the journal's state.
-        let events: Vec<Value> = crate::session_retention::load_journal_events_cached(root)
-            .map_err(|e| e.to_string())?;
-        let items: Vec<Value> = selected
-            .into_iter()
-            .map(|(id, score, why)| {
-                let node = &nodes_src
-                    .get(&id)
-                    .expect("selected id missing from its own graph");
-                let label = shown_label
-                    .get(&id)
-                    .map(String::as_str)
-                    .unwrap_or_else(|| node_text(node, "label"));
-                let kind = node_kind(node);
-                let status = candidate_status_map
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".to_string());
-                let history: Vec<Value> = events
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| {
-                        (e["op"] == "node.upsert" && node_text(&e["payload"], "id") == id)
-                            || (matches!(
-                                e["op"].as_str(),
-                                Some("edge.assert") | Some("edge.retract")
-                            ) && (node_text(&e["payload"], "from") == id
-                                || node_text(&e["payload"], "to") == id))
-                    })
-                    .map(|(i, e)| {
-                        json!({
-                            "line": i + 1,
-                            "event": e["id"],
-                            "at": e["observed_utc"],
-                            "op": e["op"],
-                            "payload": e["payload"],
-                        })
-                    })
-                    .collect();
-
-                json!({
-                    "id": id,
-                    "kind": kind,
-                    "label": label,
-                    "score": score,
-                    "status": status,
-                    "why": why,
-                    "node": node,
-                    "node_sha256": crate::ids::sha256_hex(node.to_string().as_bytes()),
-                    "history": history,
-                })
-            })
-            .collect();
-        out["candidates"] = Value::Array(items);
+        out["candidates"] = view.evidence(root, selected)?;
     } else {
         out["fields"] = json!(["id", "kind", "label", "score", "status", "why"]);
-        let rows: Vec<Value> = selected
-            .into_iter()
-            .map(|(id, score, why)| {
-                let node = &nodes_src
-                    .get(&id)
-                    .expect("selected id missing from its own graph");
-                let label = shown_label
-                    .get(&id)
-                    .map(String::as_str)
-                    .unwrap_or_else(|| node_text(node, "label"));
-                let kind = node_kind(node);
-                let status = candidate_status_map
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".to_string());
-                json!([id, kind, clip_label(label), score, status, why])
-            })
-            .collect();
-        out["rows"] = Value::Array(rows);
+        out["rows"] = view.rows(selected);
     }
 
     if let Some(budget) = options.budget {

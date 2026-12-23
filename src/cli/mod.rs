@@ -50,7 +50,10 @@ pub(crate) fn run() -> i32 {
     }
     match &cli.command {
         Commands::Conversation(args) => conversation::cmd_conversation(&cli.format, args),
-        Commands::Resume(args) => resume::cmd_resume(&cli.format, args),
+        Commands::Resume(args) => {
+            // Native transcripts need no knowledge base; only purged ones do.
+            resume::cmd_resume(resolve_root(cli.root.clone()).ok(), &cli.format, args)
+        }
         Commands::Checkpoint(args) => checkpoint::cmd_checkpoint(&cli.format, args),
         Commands::Compress(args) => compress::cmd_compress(&cli.format, args),
         Commands::Unfinished(args) => unfinished::cmd_unfinished(&cli.format, args),

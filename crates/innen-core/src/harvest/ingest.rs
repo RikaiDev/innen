@@ -85,7 +85,6 @@ pub struct SlimReport {
 /// keeps the fat originals. Idempotent — an already-capped body is skipped.
 pub fn slim_artifact_bodies(root: &Path) -> Result<SlimReport, String> {
     let journal = crate::journal::Journal::open(root).map_err(|e| e.to_string())?;
-    let entries = journal.read_all().map_err(|e| e.to_string())?;
     let artifact_type = crate::graph::NodeType::Artifact.to_string();
     let mut report = SlimReport {
         slimmed: 0,
@@ -95,26 +94,37 @@ pub fn slim_artifact_bodies(root: &Path) -> Result<SlimReport, String> {
     // Last upsert per id: the graph folds the same way, so a slim pass sees
     // exactly the nodes a query would — and an already-capped node is
     // naturally skipped, making the pass idempotent.
-    let mut latest: std::collections::BTreeMap<String, &Value> = std::collections::BTreeMap::new();
-    for entry in &entries {
-        if entry.op != "node.upsert" {
-            continue;
-        }
-        if entry.payload.get("type").and_then(Value::as_str) != Some(artifact_type.as_str()) {
-            continue;
+    // Only the nodes that need slimming are held.
+    let mut latest: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    crate::journal::for_each_line(root, |line| {
+        let Ok(entry) = serde_json::from_slice::<crate::journal::JournalEntry>(line.bytes) else {
+            return Ok(());
+        };
+        if entry.op != "node.upsert"
+            || entry.payload.get("type").and_then(Value::as_str) != Some(artifact_type.as_str())
+        {
+            return Ok(());
         }
         let Some(id) = entry.payload.get("id").and_then(Value::as_str) else {
-            continue;
+            return Ok(());
         };
-        latest.insert(id.to_string(), &entry.payload);
-    }
+        let fat = entry
+            .payload
+            .get("body")
+            .and_then(Value::as_str)
+            .is_some_and(|body| body.chars().count() > super::scan::BODY_CAP_CHARS);
+        if fat {
+            latest.insert(id.to_string(), entry.payload);
+        } else {
+            latest.remove(id);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .map_err(|e| e.to_string())?;
     for (id, payload) in latest {
         let Some(body) = payload.get("body").and_then(Value::as_str) else {
             continue;
         };
-        if body.chars().count() <= super::scan::BODY_CAP_CHARS {
-            continue;
-        }
         let (head, _) = super::scan::capped_body(body);
         let mut slim = payload.clone();
         slim["body"] = serde_json::Value::String(head);

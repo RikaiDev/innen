@@ -506,7 +506,7 @@ fn ingest_journal_diff() {
     let sweep: serde_json::Value = serde_json::from_str(lines.next().expect("sweep summary line"))
         .expect("sweep summary is json");
     assert_eq!(
-        sweep["schema"], "innen.session-retention-sweep.v3",
+        sweep["schema"], "innen.session-retention-sweep.v5",
         "the merged ingest reports its retention sweep"
     );
     assert_eq!(sweep["executed"], true, "ingest executes the sweep");

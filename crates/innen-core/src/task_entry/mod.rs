@@ -4,12 +4,16 @@
 mod admission;
 mod budget;
 mod compress;
+mod coverage;
 mod entry;
 mod expansion;
 mod fallback;
+mod fts;
 mod node_identity;
+mod output;
 mod query_terms;
 mod render;
+mod resolution;
 mod traversal;
 mod types;
 

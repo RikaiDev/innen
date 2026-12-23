@@ -7,9 +7,9 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::edge_write::{append_edge_assert, EdgeAssert};
-use crate::graph::{materialize, EdgeType};
+use crate::graph::{replay, EdgeType, Fields};
 use crate::ids::sha256_hex;
-use crate::journal::{observed_utc_now, Journal};
+use crate::journal::Journal;
 
 const LABEL_CHARS: usize = 40;
 
@@ -32,13 +32,7 @@ pub fn add_constraint(
         return Err("constraint needs --source: text without a source cannot be checked".into());
     }
     let journal = Journal::open(root).map_err(|e| e.to_string())?;
-    let events: Vec<Value> = journal
-        .read_all()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|e| json!({"op": e.op, "payload": e.payload, "observed_utc": e.observed_utc}))
-        .collect();
-    let graph = materialize(&events, Some(&observed_utc_now()), false);
+    let graph = replay(root, Fields::Only(&["type"]), None, false).map_err(|e| e.to_string())?;
     let is_project = graph.nodes.get(project).is_some_and(|n| {
         n.get("type")
             .and_then(Value::as_str)

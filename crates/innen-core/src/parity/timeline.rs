@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::journal::Journal;
+use crate::journal::JournalEntry;
 
 pub struct TimelineEntry {
     pub observed_utc: String,
@@ -12,17 +12,15 @@ pub struct TimelineEntry {
 
 /// Journal order; filter = prefix `YYYY[-MM]`; summary = label or from->to.
 pub fn timeline(root: &Path, filter: Option<&str>) -> Vec<TimelineEntry> {
-    let Ok(journal) = Journal::open(root) else {
-        return Vec::new();
-    };
-    let Ok(entries) = journal.read_all() else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(entries.len());
-    for e in entries {
+    let mut out = Vec::new();
+    // A torn line is skipped; an unreadable journal ends the history early.
+    let _ = crate::journal::for_each_line(root, |line| {
+        let Ok(e) = serde_json::from_slice::<JournalEntry>(line.bytes) else {
+            return Ok(());
+        };
         if let Some(f) = filter {
             if !f.is_empty() && !e.observed_utc.starts_with(f) {
-                continue;
+                return Ok(());
             }
         }
         let summary = match e.op.as_str() {
@@ -60,6 +58,7 @@ pub fn timeline(root: &Path, filter: Option<&str>) -> Vec<TimelineEntry> {
             op: e.op,
             summary,
         });
-    }
+        Ok::<(), std::io::Error>(())
+    });
     out
 }

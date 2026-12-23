@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::journal::JournalEntry;
+use crate::journal::{for_each_line, JournalEntry};
 
 use super::paths::{is_not_found, journal_path};
 use super::Check;
@@ -21,37 +21,32 @@ pub(super) fn check_journal(root: &Path) -> Check {
             detail: format!("root is not a directory: {}", root.display()),
         };
     }
-    let content = match fs::read_to_string(journal_path(root)) {
-        Ok(content) => content,
-        Err(e) if is_not_found(&e) => {
-            return Check {
-                name,
-                ok: true,
-                detail: "no journal file (empty)".to_string(),
-            };
-        }
-        Err(e) => {
-            return Check {
-                name,
-                ok: false,
-                detail: format!("journal unreadable: {e}"),
-            };
-        }
-    };
+    if matches!(fs::metadata(journal_path(root)), Err(e) if is_not_found(&e)) {
+        return Check {
+            name,
+            ok: true,
+            detail: "no journal file (empty)".to_string(),
+        };
+    }
     let mut entries = 0usize;
     let mut bad = 0usize;
     let mut first_bad_line = 0usize;
-    for (lineno, line) in content.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
+    let read = for_each_line(root, |line| {
         entries += 1;
-        if serde_json::from_str::<JournalEntry>(line).is_err() {
+        if serde_json::from_slice::<JournalEntry>(line.bytes).is_err() {
             bad += 1;
             if first_bad_line == 0 {
-                first_bad_line = lineno + 1;
+                first_bad_line = line.number;
             }
         }
+        Ok::<(), std::io::Error>(())
+    });
+    if let Err(e) = read {
+        return Check {
+            name,
+            ok: false,
+            detail: format!("journal unreadable: {e}"),
+        };
     }
     if bad == 0 {
         Check {

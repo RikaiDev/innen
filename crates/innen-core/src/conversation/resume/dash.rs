@@ -1,9 +1,14 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use super::super::sources::{self, Source};
 use super::super::ReadError;
 use super::{latest_event_timestamp, system_time_to_rfc3339, Candidate};
+
+/// The first events carry the working directory; a transcript without one in
+/// this many lines falls back to the decoded directory name.
+const CWD_SCAN_LINES: usize = 50;
 
 pub(crate) fn scan_dash_named_projects(
     source: Source,
@@ -45,12 +50,13 @@ pub(crate) fn scan_dash_named_projects(
                                 .and_then(|m| m.modified().ok())
                                 .map(system_time_to_rfc3339)
                         });
+                        let project = recorded_cwd(&path).unwrap_or_else(|| reconstructed.clone());
                         candidates.push(Candidate {
                             id,
                             source,
                             modified,
                             path,
-                            project: Some(reconstructed.clone()),
+                            project: Some(project),
                             parent_id: None,
                         });
                     }
@@ -100,4 +106,40 @@ pub(crate) fn scan_dash_named_projects(
         }
     }
     Ok(())
+}
+
+/// The working directory the transcript itself records. The directory name
+/// encodes both `/` and `-` as `-`, so decoding it only guesses.
+fn recorded_cwd(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    BufReader::new(file)
+        .lines()
+        .take(CWD_SCAN_LINES)
+        .map_while(Result::ok)
+        .filter(|line| line.contains("\"cwd\""))
+        .find_map(|line| {
+            serde_json::from_str::<serde_json::Value>(&line).ok()?["cwd"]
+                .as_str()
+                .map(str::to_string)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dashed_project_name_comes_from_the_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("-work-my-app");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("00000000-0000-4000-8000-000000000001.jsonl"),
+            "{\"type\":\"mode\"}\n{\"cwd\":\"/work/my-app\",\"timestamp\":\"2030-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        scan_dash_named_projects(Source::Claude, root.path(), &[], &mut found).unwrap();
+        assert_eq!(found[0].project.as_deref(), Some("/work/my-app"));
+    }
 }

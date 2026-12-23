@@ -326,11 +326,7 @@ pub(crate) fn sqlite(path: &Path, sql: &str) -> Result<Vec<Value>, ReadError> {
         }
         let conn = &cache[path];
         let mut stmt = conn.prepare(sql).map_err(|e| err(path, e))?;
-        let names: Vec<String> = stmt
-            .column_names()
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
+        let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
         let rows = stmt
             .query_map([], |row| {
                 let mut object = serde_json::Map::new();

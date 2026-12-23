@@ -31,8 +31,7 @@
 
 use std::path::Path;
 
-use crate::graph::materialize;
-use crate::journal::Journal;
+use crate::graph::{replay, Fields};
 
 /// A page section. A member matches on its id prefix first, then on its type.
 struct Section {
@@ -217,23 +216,17 @@ impl Member {
 }
 
 pub fn project_render(root: &Path, id: &str) -> Result<String, String> {
-    let materialized = match Journal::open(root).and_then(|j| {
-        j.read_all().map(|entries| {
-            entries
-                .iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "op": e.op,
-                        "payload": e.payload,
-                        "observed_utc": e.observed_utc,
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-    }) {
-        Ok(events) => materialize(&events, None, true),
-        Err(_) => materialize(&[], None, true),
-    };
+    let fields = [
+        "type",
+        "label",
+        "path",
+        "date",
+        "status",
+        "summary",
+        "organization",
+    ];
+    let materialized = replay(root, Fields::Only(&fields), None, true)
+        .map_err(|e| format!("read journal: {e}"))?;
     let resolved = crate::graph::resolve_project_id(&materialized, id)?;
     let (target_id, project) = materialized
         .nodes

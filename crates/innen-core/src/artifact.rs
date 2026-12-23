@@ -254,16 +254,9 @@ fn find_reusable_artifact(dir: &Path, bytes: &[u8]) -> Result<Option<PathBuf>, A
 }
 
 fn resolve_project(root: &Path, input: &str) -> Result<String, ArtifactError> {
-    let journal = crate::journal::Journal::open(root)
-        .map_err(|e| ArtifactError::Journal(format!("open journal: {e}")))?;
-    let events = journal
-        .read_all()
+    let fields = crate::graph::Fields::Only(&["type", "label", "path"]);
+    let graph = crate::graph::replay(root, fields, None, false)
         .map_err(|e| ArtifactError::Journal(format!("read journal: {e}")))?;
-    let raw: Vec<_> = events
-        .iter()
-        .map(|e| serde_json::json!({"op":e.op,"payload":e.payload,"observed_utc":e.observed_utc}))
-        .collect();
-    let graph = crate::graph::materialize(&raw, None, false);
     crate::graph::resolve_project_id(&graph, input)
         .map_err(|e| ArtifactError::Journal(format!("missing graph endpoint: {e}")))
 }

@@ -50,14 +50,14 @@ pub(super) fn delete_candidate(
     assessment: &Assessment,
     source_root: Option<&Path>,
 ) -> Result<Vec<PathBuf>, Error> {
-    // Codex and OpenCode delete through their own CLI, which only knows its
-    // canonical store: with a --source-root override it would delete the
-    // same id from the real store while the assessed copy stays in place.
-    if source_root.is_some() && matches!(candidate.source, Source::Codex | Source::Opencode) {
-        return Err(Error::Purge(format!(
-            "{} deletes through its own CLI and its canonical store; refusing with --source-root",
-            candidate.source.as_str()
-        )));
+    // Codex deletes through its own CLI, which only knows its canonical store:
+    // with a --source-root override it would delete the same id from the real
+    // store while the assessed copy stays in place.
+    if source_root.is_some() && candidate.source == Source::Codex {
+        return Err(Error::Purge(
+            "codex deletes through its own CLI and its canonical store; refusing with --source-root"
+                .into(),
+        ));
     }
     let identities = snapshot_target_identities(&assessment.targets)?;
     let current = bundle(candidate)?;
@@ -84,6 +84,9 @@ pub(super) fn delete_candidate(
 
     match candidate.source {
         Source::Codex => run_delete("codex", &["delete", "--force", &candidate.id])?,
+        // The CLI only knows its canonical store; a store named explicitly is
+        // changed in place, like the bulk path does.
+        Source::Opencode if source_root.is_some() => delete_shared_db_session(candidate)?,
         // --standalone keeps the delete off the shared background service: that
         // service holds the session database open for the whole host, so a
         // delete that goes through it leaves the store locked and every
@@ -178,10 +181,12 @@ pub(super) fn antigravity_store_root(targets: &[PathBuf]) -> Option<PathBuf> {
 }
 
 mod antigravity;
+pub(super) mod indexed;
 pub(super) mod sqlite;
 
 use antigravity::delete_antigravity;
-use sqlite::{delete_indexed_session, delete_shared_db_session, session_directory};
+use indexed::{delete_indexed_session, session_directory};
+use sqlite::delete_shared_db_session;
 
 /// Arguments for `opencode session delete`.
 ///

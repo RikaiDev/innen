@@ -14,10 +14,21 @@
 //! `edge.assert`/`edge.retract` need strings `from`/`to`/`type`;
 //! `config.set` needs string `key`.
 
+mod history;
+mod lines;
+mod repair;
+mod time;
+mod validate;
+
+pub(crate) use history::node_histories;
+pub(crate) use lines::{for_each_line, for_each_line_in, journal_file};
+use repair::keep_value;
+pub use time::{format_utc, observed_utc_now};
+use validate::validate;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
@@ -71,91 +82,6 @@ pub struct Journal {
     pub root: PathBuf,
 }
 
-/// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`, hand-rolled from `UNIX_EPOCH`
-/// (inverse of Howard Hinnant's days-from-civil). No new dependencies.
-pub fn observed_utc_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format_utc(secs)
-}
-
-/// Format Unix seconds as `YYYY-MM-DDTHH:MM:SSZ`.
-pub fn format_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let secs_of_day = secs % 86_400;
-    // Civil date from day count (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{year:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        secs_of_day / 3600,
-        (secs_of_day % 3600) / 60,
-        secs_of_day % 60
-    )
-}
-
-/// Minimal per-op shape check. Unknown ops are rejected before any disk
-/// write; full type validation is not enforced.
-fn validate(op: &str, payload: &Value) -> Result<(), JournalError> {
-    if !ALLOWED_OPS.contains(&op) {
-        return Err(JournalError::UnknownOp(op.to_string()));
-    }
-    let obj = payload.as_object().ok_or_else(|| {
-        JournalError::SchemaViolation(format!("{op}: payload must be a JSON object"))
-    })?;
-    let need = |key: &str| match obj.get(key) {
-        Some(Value::String(_)) => Ok(()),
-        _ => Err(JournalError::SchemaViolation(format!(
-            "{op}: requires string field `{key}`"
-        ))),
-    };
-    match op {
-        "node.upsert" => need("id")?,
-        "edge.assert" | "edge.retract" => {
-            need("from")?;
-            need("to")?;
-            need("type")?;
-        }
-        "config.set" => need("key")?,
-        // The aggregate record names its own schema so a reader can tell one
-        // sweep's bulk removal from the next without knowing the op history.
-        "retention.aggregate_purge" => need("schema")?,
-        _ => unreachable!("op membership checked above"),
-    }
-    Ok(())
-}
-
-/// Quarantine predicate for `open`: keep lines that parse as JSON objects
-/// with string `id` and `op`. Anything else (unparseable, non-object,
-/// missing id/op) is moved to quarantine byte-for-byte.
-fn keep_line(line: &str) -> bool {
-    match serde_json::from_str::<Value>(line) {
-        Ok(value) => keep_value(&value),
-        Err(_) => false,
-    }
-}
-
-/// The same predicate for an already parsed line.
-fn keep_value(value: &Value) -> bool {
-    match value {
-        Value::Object(obj) => {
-            matches!(obj.get("id"), Some(Value::String(_)))
-                && matches!(obj.get("op"), Some(Value::String(_)))
-        }
-        _ => false,
-    }
-}
-
 /// The event shape every reader expects: `{"id","op","payload","observed_utc"}`.
 /// The fields are moved out of the parsed line, so a 1.3 GB journal is parsed
 /// once and never deep-copied.
@@ -174,6 +100,10 @@ fn normalize_event(value: Value) -> Value {
         "observed_utc": observed_utc,
     })
 }
+
+/// Long text fields. Retention decides from ids, hashes and links and never
+/// reads them, and they are most of the journal.
+const TEXT_FIELDS: [&str; 4] = ["body", "intent", "response", "answers"];
 
 impl Journal {
     fn innen_dir(&self) -> PathBuf {
@@ -215,11 +145,11 @@ impl Journal {
     /// then reading it cost two reads and two parses of the whole journal —
     /// 7m19s per sweep on the owner's 1.3 GB journal (measured 2026-12-16).
     ///
+    /// The events come without [`TEXT_FIELDS`]: the caller holds them all.
+    ///
     /// The lock is taken exactly as in [`Journal::open`]: one holder at a
     /// time, released before the handle is returned.
-    pub fn open_with_events(
-        root: impl AsRef<Path>,
-    ) -> Result<(Self, Vec<Value>), JournalError> {
+    pub fn open_with_events(root: impl AsRef<Path>) -> Result<(Self, Vec<Value>), JournalError> {
         let journal = Self {
             root: root.as_ref().to_path_buf(),
         };
@@ -258,13 +188,16 @@ impl Journal {
             if line.is_empty() {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
                 corrupt += 1;
                 continue;
             };
             if !keep_value(&value) {
                 corrupt += 1;
                 continue;
+            }
+            if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
+                payload.retain(|key, _| !TEXT_FIELDS.contains(&key.as_str()));
             }
             events.push(normalize_event(value));
         }
@@ -276,95 +209,6 @@ impl Journal {
             self.repair_journal()?;
         }
         Ok(events)
-    }
-
-    fn quarantine_scan(&self) -> Result<(), JournalError> {
-        // The detection pass writes nothing: a clean journal (the normal
-        // case) must not cost a full copy of 1.33 GB. The repair pass then
-        // streams the file once more, writing the good lines to a replacement
-        // file and the bad lines to the quarantine. The journal is never held
-        // as one String — that allocation beside the parsed events was the
-        // memory blow-up the streaming reader exists to avoid.
-        if !self.journal_path().is_file() {
-            return Ok(());
-        }
-        if self.count_corrupt_lines()? == 0 {
-            return Ok(()); // leave a clean file untouched
-        }
-        self.repair_journal()
-    }
-
-    /// How many lines of the journal are corrupt.
-    fn count_corrupt_lines(&self) -> Result<usize, JournalError> {
-        use std::io::BufRead as _;
-        let file = fs::File::open(self.journal_path())?;
-        let reader = std::io::BufReader::with_capacity(1 << 20, file);
-        let mut bad = 0usize;
-        for line in reader.lines() {
-            let line = line?;
-            if line.is_empty() {
-                continue;
-            }
-            if !keep_line(&line) {
-                bad += 1;
-            }
-        }
-        Ok(bad)
-    }
-
-    /// Rewrite the journal without its corrupt lines and quarantine them.
-    ///
-    /// The corrupt lines go to the quarantine as they are read: a journal
-    /// whose every line is corrupt must not be held in memory to be
-    /// quarantined — that was the whole point of the streaming reader.
-    fn repair_journal(&self) -> Result<(), JournalError> {
-        use std::io::BufRead as _;
-        let path = self.journal_path();
-        let file = fs::File::open(&path)?;
-        let reader = std::io::BufReader::with_capacity(1 << 20, file);
-        let repair_path = self.innen_dir().join("journal.jsonl.repair");
-        let mut good_tmp = std::io::BufWriter::new(fs::File::create(&repair_path)?);
-        let date = observed_utc_now()[..10].to_string();
-        let qdir = self.innen_dir().join("quarantine");
-        fs::create_dir_all(&qdir)?;
-        let qpath = qdir.join(format!("{date}.jsonl"));
-        let mut quarantine = OpenOptions::new().create(true).append(true).open(&qpath)?;
-        let mut bad = 0usize;
-        for line in reader.lines() {
-            let line = line?;
-            if line.is_empty() {
-                continue;
-            }
-            if keep_line(&line) {
-                good_tmp.write_all(line.as_bytes())?;
-                good_tmp.write_all(b"\n")?;
-            } else {
-                bad += 1;
-                quarantine.write_all(line.as_bytes())?;
-                quarantine.write_all(b"\n")?;
-                let report = serde_json::json!({
-                    "quarantined": qpath.to_string_lossy(),
-                    "reason": "corrupt-line",
-                    "sha": crate::ids::sha256_hex(line.as_bytes()),
-                });
-                eprintln!("{report}");
-            }
-        }
-        if bad == 0 {
-            // Nothing was corrupt after all: leave the journal untouched.
-            let _ = fs::remove_file(&repair_path);
-            return Ok(());
-        }
-        quarantine.sync_all()?;
-        drop(quarantine);
-        good_tmp.flush()?;
-        good_tmp.get_ref().sync_all()?;
-        drop(good_tmp);
-        // Rebuild without the bad lines; rename is atomic in the same dir.
-        let tmp_path = self.innen_dir().join("journal.jsonl.tmp");
-        fs::rename(&repair_path, &tmp_path)?;
-        fs::rename(&tmp_path, &path)?;
-        Ok(())
     }
 
     /// Validate and append one event; returns its convergent event id.
@@ -406,19 +250,13 @@ impl Journal {
     /// crash that happened after `open`) are skipped; use `open` to
     /// quarantine them.
     pub fn read_all(&self) -> Result<Vec<JournalEntry>, JournalError> {
-        let content = match fs::read_to_string(self.journal_path()) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            other => other?,
-        };
         let mut out = Vec::new();
-        for line in content.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<JournalEntry>(line) {
+        for_each_line(&self.root, |line| {
+            if let Ok(entry) = serde_json::from_slice(line.bytes) {
                 out.push(entry);
             }
-        }
+            Ok::<(), JournalError>(())
+        })?;
         Ok(out)
     }
 }

@@ -53,7 +53,7 @@ use tantivy::query::QueryParser;
 use tantivy::schema::Value as _;
 use tantivy::{doc, Index, TantivyDocument};
 
-use crate::graph::{materialize, validate, Endpoint, NodeType};
+use crate::graph::{replay_with_log, validate, Endpoint, Fields, NodeType};
 use crate::index::{ensure_tokenizer, schema};
 use crate::journal::{observed_utc_now, Journal};
 
@@ -176,50 +176,44 @@ pub fn query(root: impl AsRef<Path>, params: &QueryParams) -> Result<QueryOutput
     }
 
     // Journal open also performs the quarantine scan; real I/O errors are fatal.
-    let journal = Journal::open(root)?;
+    Journal::open(root)?;
     let mut warnings: Vec<String> = Vec::new();
     if has_quarantine(root) {
         warnings.push("quarantined_skipped".to_string());
     }
 
-    let entries = journal.read_all()?;
-    let events: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|e| {
-            serde_json::json!({
-                "op": e.op,
-                "payload": e.payload,
-                "observed_utc": e.observed_utc,
-            })
-        })
-        .collect();
-    // `--as-of` defaults to now and passes into `materialize()`.
+    // `--as-of` defaults to now. Full nodes are read one at a time.
     let as_of = params.as_of.clone().unwrap_or_else(observed_utc_now);
-    let materialized = materialize(&events, Some(&as_of), params.include_expired);
+    let (materialized, log) = replay_with_log(
+        root,
+        Fields::Only(&["type", "label", "provenance"]),
+        Some(&as_of),
+        params.include_expired,
+    )?;
 
-    // --- FTS over a throwaway in-RAM index. ---
+    // --- FTS: the index on disk when it is current, else one built in RAM. ---
     let index_schema = schema();
     let body_field = index_schema.get_field("body").expect("schema defines body");
     let id_field = index_schema.get_field("id").expect("schema defines id");
-    let index = Index::create_in_ram(index_schema);
-    // Single tokenizer registration: the same `Index` serves both indexing
-    // (below) and searching (reader/searcher); its TokenizerManager is
-    // shared so one idempotent register before first use covers both.
-    ensure_tokenizer(&index);
-    {
-        let mut writer = index.writer(15_000_000)?;
-        let mut ids: Vec<&String> = materialized.nodes.keys().collect();
-        ids.sort();
-        for id in ids {
-            let node = &materialized.nodes[id];
-            let text = crate::task_entry::node_searchable_text(node);
-            writer.add_document(doc!(
-                body_field => text,
-                id_field => id.clone(),
-            ))?;
+    let index = match crate::index::fresh_fts(root) {
+        Some(index) => index,
+        None => {
+            let index = Index::create_in_ram(index_schema);
+            // Registered once: the same `Index` indexes here and searches below.
+            ensure_tokenizer(&index);
+            let mut writer = index.writer(15_000_000)?;
+            for id in log.ids() {
+                let node = log.node(id)?.unwrap_or_default();
+                let text = crate::task_entry::node_searchable_text(&node);
+                writer.add_document(doc!(
+                    body_field => text,
+                    id_field => id,
+                ))?;
+            }
+            writer.commit()?;
+            index
         }
-        writer.commit()?;
-    }
+    };
     let reader = index.reader()?;
     let searcher = reader.searcher();
 
@@ -382,7 +376,7 @@ pub fn query(root: impl AsRef<Path>, params: &QueryParams) -> Result<QueryOutput
 
     let mut hits = Vec::with_capacity(ranked.len());
     for (id, score, why) in ranked {
-        let node = &materialized.nodes[id];
+        let node = &log.node(id)?.unwrap_or_default();
         let label = node_text(node, "label").to_string();
         hits.push(Hit {
             node_id: id.to_string(),
@@ -462,6 +456,41 @@ mod tests {
         assert_eq!(out.hits.len(), 1);
         assert_eq!(out.hits[0].node_id, "a:1");
         assert_eq!(out.warnings, vec!["truncated".to_string()]);
+    }
+
+    #[test]
+    fn the_index_on_disk_gives_the_same_hits_and_is_skipped_when_stale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = Journal::open(dir.path()).expect("open");
+        let add = |id: &str, label: &str, body: &str| {
+            let node = serde_json::json!({"id": id, "type": "Task", "label": label, "body": body});
+            journal.append("node.upsert", &node).expect("append");
+        };
+        add("a:1", "first", "orchid report");
+        add("a:2", "second", "orchid orchid notes");
+        add("a:3", "third", "unrelated");
+        let run = || {
+            let params = QueryParams {
+                q: "orchid".to_string(),
+                as_of: None,
+                limit: 10,
+                include_expired: false,
+            };
+            let out = query(dir.path(), &params).expect("query");
+            out.hits
+                .into_iter()
+                .map(|hit| (hit.node_id, hit.score))
+                .collect::<Vec<_>>()
+        };
+        let in_ram = run();
+        assert_eq!(in_ram.len(), 2);
+        crate::index::build(dir.path()).expect("build");
+        assert!(crate::index::fresh_fts(dir.path()).is_some());
+        assert_eq!(run(), in_ram);
+
+        add("a:4", "fourth", "orchid addendum");
+        assert!(crate::index::fresh_fts(dir.path()).is_none());
+        assert_eq!(run().len(), 3);
     }
 
     #[test]

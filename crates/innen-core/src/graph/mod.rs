@@ -13,13 +13,15 @@
 
 mod adjacency;
 mod materialize;
+mod replay;
 mod requests;
 
 pub use adjacency::{validate, AdjacencyError, EdgeType, Endpoint, NodeType};
-pub(crate) use materialize::filter_edges;
+pub(crate) use materialize::{filter_edges, Folder};
 pub use materialize::{
     is_uri_shape, materialize, materialize_stream, resolve_project_id, Materialized, StoredEdge,
 };
+pub use replay::{replay, replay_with_log, Fields, NodeLog};
 pub use requests::{
     check_node_provenance, validate_relate_request, validate_relate_request_strict,
     NodeProvenanceError, RelateRequestError,

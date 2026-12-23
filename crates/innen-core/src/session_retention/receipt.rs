@@ -1,6 +1,9 @@
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
-pub(super) fn record_purge_attempt(journal: &Journal, candidate: &Candidate) -> Result<String, Error> {
+pub(super) fn record_purge_attempt(
+    journal: &Journal,
+    candidate: &Candidate,
+) -> Result<String, Error> {
     let observed_utc = observed_utc_now();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)

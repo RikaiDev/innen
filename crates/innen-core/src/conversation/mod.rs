@@ -55,6 +55,15 @@ use serde::Serialize;
 #[error("{0}")]
 pub struct ReadError(pub(crate) String);
 
+pub(crate) const NOT_FOUND: &str = "conversation not found: ";
+
+impl ReadError {
+    /// No native store holds the session, as opposed to one that failed to read.
+    pub fn is_not_found(&self) -> bool {
+        self.0.starts_with(NOT_FOUND)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Page {
     pub session_id: String,

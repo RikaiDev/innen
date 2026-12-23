@@ -737,7 +737,7 @@ fn sweep_compacts_an_unattested_closed_session_then_purges_it() {
     );
 
     // Exchange nodes: one per user turn, indexed for intent-keyed retrieval
-    // (v0.26.0). The journal carries the node and its PART_OF edge.
+    // (v0.26.0). The journal carries the node and its belongs_to edge.
     let journal_text = std::fs::read_to_string(kb.path().join(".innen/journal.jsonl")).unwrap();
     let exchange_id = format!("exchange:claude:{ID}:1");
     assert!(
@@ -750,7 +750,7 @@ fn sweep_compacts_an_unattested_closed_session_then_purges_it() {
     );
     assert!(
         journal_text.contains(&format!("\"from\":\"{exchange_id}\""))
-            && journal_text.contains("\"type\":\"PART_OF\""),
+            && journal_text.contains("\"type\":\"belongs_to\""),
         "the exchange is wired to its conversation"
     );
 }
@@ -1156,7 +1156,10 @@ fn kiro_delete_removes_the_session_directory() {
 fn a_shared_store_purge_clears_every_session_keyed_table() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("session-store.db");
-    let session_dir = root.path().join("sessions").join("f3853ecd-4bbc-4b1b-afd5-0e31f868b42c");
+    let session_dir = root
+        .path()
+        .join("sessions")
+        .join("f3853ecd-4bbc-4b1b-afd5-0e31f868b42c");
     fs::create_dir_all(&session_dir).unwrap();
     let transcript = session_dir.join("transcript.jsonl");
     fs::write(&transcript, "{}\n").unwrap();
@@ -1253,7 +1256,14 @@ fn a_refused_compaction_is_counted_as_a_failure() {
         )
         .unwrap();
 
-    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true, None).unwrap();
+    let run = sweep(
+        kb.path(),
+        Some(Source::Claude),
+        Some(store.path()),
+        true,
+        None,
+    )
+    .unwrap();
     assert_eq!(run.failed, 1, "the refusal is a failure: {:?}", run.items);
     assert_eq!(run.items.len(), 1);
     assert_eq!(run.items[0].status, "failed");
@@ -1324,7 +1334,11 @@ fn the_session_index_pulls_in_knowledge_nodes_named_by_the_receipt() {
     ];
     let index = SessionEventIndex::build(&events, &["ses_alpha".into()]);
     let scoped = index.scoped("ses_alpha", &events);
-    assert_eq!(scoped.len(), 2, "the named knowledge node must be in scope: {scoped:?}");
+    assert_eq!(
+        scoped.len(),
+        2,
+        "the named knowledge node must be in scope: {scoped:?}"
+    );
     assert!(scoped
         .iter()
         .any(|event| event["payload"]["id"] == "knowledge:shared:abc"));
@@ -1391,23 +1405,22 @@ fn a_shared_store_purge_batches_the_whole_store_in_one_transaction() {
         )
         .unwrap();
     }
-    conn.execute(
-        "INSERT INTO session_v2 VALUES('ses_keep', NULL, 0)",
-        [],
-    )
-    .unwrap();
+    conn.execute("INSERT INTO session_v2 VALUES('ses_keep', NULL, 0)", [])
+        .unwrap();
     conn.execute(
         "INSERT INTO session_message VALUES('m_keep', 'ses_keep', '{}')",
         [],
     )
     .unwrap();
 
-    delete_shared_db_sessions(&db, &["session_v2".to_string()], &["ses_one".to_string(), "ses_two".to_string()])
-        .unwrap();
+    delete_shared_db_sessions(
+        &db,
+        &["session_v2".to_string()],
+        &["ses_one".to_string(), "ses_two".to_string()],
+    )
+    .unwrap();
 
-    let count = |sql: &str| -> i64 {
-        conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap()
-    };
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap() };
     assert_eq!(count("SELECT count(*) FROM session_v2"), 1);
     assert_eq!(
         count("SELECT count(*) FROM session_v2 WHERE id IN ('ses_one','ses_two')"),
@@ -1457,9 +1470,7 @@ fn the_owner_table_is_found_by_its_shape_not_its_name() {
         parent_id: None,
     };
     delete_shared_db_session(&candidate).unwrap();
-    let count = |sql: &str| -> i64 {
-        conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap()
-    };
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap() };
     assert_eq!(count("SELECT count(*) FROM session_v2"), 0);
     assert_eq!(count("SELECT count(*) FROM session_message"), 0);
 }
@@ -1513,16 +1524,13 @@ fn a_session_directory_holding_the_shared_database_is_never_removed() {
         blocker_codes: vec![],
         targets: vec![db.clone()],
     };
-    let error = super::delete_adapter::sqlite::delete_indexed_session(&candidate, &assessment)
+    let error = super::delete_adapter::indexed::delete_indexed_session(&candidate, &assessment)
         .expect_err("the shared database's directory must be refused");
     assert!(
         error.to_string().contains("shared database"),
         "the refusal names the reason: {error}"
     );
-    assert!(
-        db.exists(),
-        "the shared database file is still there"
-    );
+    assert!(db.exists(), "the shared database file is still there");
     assert!(
         sqlite_dir.exists(),
         "the directory holding the shared database is still there"
@@ -1563,52 +1571,176 @@ fn one_budget_covers_both_queues() {
     }
 }
 
-/// A parent is never bulk-purged, however short its transcript.
-///
-/// Deleting a session that the store lists children for takes the children
-/// with it. The per-session path blocks that (the policy's blocker); the
-/// aggregate path used to fabricate an eligible assessment and delete the
-/// parent anyway.
-#[test]
-fn a_parent_with_children_is_never_dispatch_noise_for_the_bulk_path() {
-    let root = tempfile::tempdir().unwrap();
-    let db = root.path().join("opencode.db");
-    let conn = rusqlite::Connection::open(&db).unwrap();
+/// One store with every family shape the sweep has to tell apart.
+fn family_store() -> tempfile::TempDir {
+    let store = tempfile::tempdir().unwrap();
+    let conn = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
     conn.execute_batch(
-        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,time_updated INTEGER);
-         CREATE TABLE session_message(message_id TEXT PRIMARY KEY,session_id TEXT,data TEXT);
-         INSERT INTO session_v2 VALUES('ses_parent', NULL, 0);
-         INSERT INTO session_v2 VALUES('ses_child', 'ses_parent', 0);
-         INSERT INTO session_message VALUES('m1', 'ses_parent', '{}');",
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+         CREATE TABLE session_part(id TEXT PRIMARY KEY,message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,time_created INTEGER,data TEXT);",
     )
     .unwrap();
-    let candidate = |id: &str| Candidate {
-        id: id.into(),
-        source: Source::Opencode,
-        modified: None,
-        path: db.clone(),
-        project: None,
-        parent_id: None,
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let add = |id: &str, parent: Option<&str>, updated: i64, rows: &[(&str, &str)]| {
+        conn.execute(
+            "INSERT INTO session_v2 VALUES(?1,?2,'/tmp/p',1000,?3)",
+            rusqlite::params![id, parent, updated],
+        )
+        .unwrap();
+        for (seq, (kind, text)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO session_message VALUES(?1,?2,?3,?4,1000,?5)",
+                rusqlite::params![
+                    format!("{id}-{seq}"),
+                    id,
+                    kind,
+                    seq as i64,
+                    json!({ "text": text }).to_string()
+                ],
+            )
+            .unwrap();
+        }
     };
-    let facts = SharedFacts::build(&[candidate("ses_parent"), candidate("ses_child")]);
-    // The parent is short, so the value classifier calls it dispatch noise…
-    assert!(super::value::is_dispatch_noise_with(
-        &candidate("ses_parent"),
-        Some(&db),
-        None
-    ));
-    // …but the bulk rule refuses it: the store lists a child for it.
-    assert!(!super::value::is_bulk_dispatch_noise(
-        &candidate("ses_parent"),
-        Some(&db),
-        Some(&facts)
-    ));
-    // The child itself stays dispatch noise: it has no children of its own.
-    assert!(super::value::is_bulk_dispatch_noise(
-        &candidate("ses_child"),
-        Some(&db),
-        Some(&facts)
-    ));
+    let talk = [
+        ("user", "Which port does the server use?"),
+        ("assistant", "Port 3000"),
+    ];
+    let task = [("user", "Check the third file"), ("assistant", "done")];
+    let template = [
+        ("user", "Review one unit of the report against the rubric"),
+        ("assistant", "ok"),
+    ];
+    add("ses_lead", None, 2000, &talk);
+    add("ses_lead_a", Some("ses_lead"), 2000, &task);
+    add("ses_lead_b", Some("ses_lead"), 2000, &task);
+    add("ses_lead_b_deep", Some("ses_lead_b"), 2000, &task);
+    // The template would make this one a dispatch; it dispatched another.
+    add("ses_run_lead", None, 2000, &template);
+    add("ses_run_lead_a", Some("ses_run_lead"), 2000, &task);
+    for n in 1..=4 {
+        add(&format!("ses_run{n}"), None, 2000, &template);
+    }
+    add("ses_busy", None, 2000, &talk);
+    add("ses_busy_idle", Some("ses_busy"), 2000, &task);
+    add("ses_busy_live", Some("ses_busy"), now, &task);
+    add("ses_blank", None, 2000, &[("idle", "")]);
+    add(
+        "ses_worker",
+        None,
+        2000,
+        &[
+            ("user", "You are a bounded worker. Count the files."),
+            ("assistant", "There are 7"),
+        ],
+    );
+    store
+}
+
+/// The plan does not depend on how the work is sliced.
+///
+/// The sweep changes the store that it classifies. It used to classify again
+/// on every invocation, so removing the children of a kept conversation made
+/// the next slice remove the conversation, and a dry run named neither.
+#[test]
+fn a_dry_run_one_run_and_many_slices_agree_on_every_session() {
+    let outcome = |receipt: &SweepReceipt, into: &mut BTreeMap<String, &'static str>| {
+        for item in &receipt.items {
+            let action = match item.status.as_str() {
+                "dispatch-noise" | "aggregate-purged" => "drop",
+                "compactable" | "eligible" | "removed" => "store",
+                other => panic!("{}: {other} {:?}", item.session_id, item.detail),
+            };
+            assert!(into.insert(item.session_id.clone(), action).is_none());
+        }
+        assert!(
+            receipt.unplanned_gone.is_empty(),
+            "{:?}",
+            receipt.unplanned_gone
+        );
+    };
+    let run = |kb: &Path, store: &Path, execute, budget| {
+        sweep(kb, Some(Source::Opencode), Some(store), execute, budget).unwrap()
+    };
+
+    let (kb, store) = (tempfile::tempdir().unwrap(), family_store());
+    let (mut planned, mut at_once, mut sliced) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let dry = run(kb.path(), store.path(), false, None);
+    outcome(&dry, &mut planned);
+    assert_eq!(dry.kept["a child session is kept"], 1, "{:?}", dry.kept);
+    assert_eq!(dry.in_progress, 1);
+    let expected: BTreeMap<String, &str> = [
+        ("ses_lead", "store"),
+        ("ses_lead_a", "drop"),
+        ("ses_lead_b", "drop"),
+        ("ses_lead_b_deep", "drop"),
+        ("ses_run_lead", "store"),
+        ("ses_run_lead_a", "drop"),
+        ("ses_run1", "drop"),
+        ("ses_run2", "drop"),
+        ("ses_run3", "drop"),
+        ("ses_run4", "drop"),
+        ("ses_busy_idle", "drop"),
+        ("ses_blank", "drop"),
+        ("ses_worker", "store"),
+    ]
+    .into_iter()
+    .map(|(id, action)| (id.to_string(), action))
+    .collect();
+    assert_eq!(planned, expected);
+
+    let whole = run(kb.path(), store.path(), true, None);
+    outcome(&whole, &mut at_once);
+    assert_eq!(at_once, expected);
+    assert_eq!(whole.index.as_deref(), Some("rebuilt"));
+    assert_eq!(whole.upkeep.len(), 1);
+    // Everything stored resumes, also the prompt that reads as harness text.
+    for (id, action) in &expected {
+        let brief = crate::conversation::resume::archived_brief(kb.path(), "opencode", id).unwrap();
+        assert_eq!(brief.is_some(), *action == "store", "{id}");
+    }
+
+    let (kb, store) = (tempfile::tempdir().unwrap(), family_store());
+    for _ in 0..40 {
+        let slice = run(kb.path(), store.path(), true, Some(2));
+        outcome(&slice, &mut sliced);
+        if slice.remaining == 0 {
+            break;
+        }
+    }
+    assert_eq!(sliced, expected);
+}
+
+/// Freed pages go back to the disk, but never under a tool that is running.
+#[test]
+fn a_store_is_compacted_only_when_nobody_has_it_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE t(x BLOB);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200)
+         INSERT INTO t SELECT randomblob(4000) FROM n;
+         DELETE FROM t;",
+    )
+    .unwrap();
+    let held = super::upkeep::compact_store(&db);
+    assert!(
+        !held.compacted && held.bytes_after == held.bytes_before,
+        "{held:?}"
+    );
+    drop(conn);
+    let released = super::upkeep::compact_store(&db);
+    assert!(released.compacted, "{released:?}");
+    assert!(released.bytes_after < released.bytes_before / 4);
+    assert!(
+        !super::upkeep::compact_store(&db).compacted,
+        "nothing left to reclaim"
+    );
 }
 
 /// The receipt's counters are the item list's own counts.
@@ -1638,8 +1770,19 @@ fn the_receipt_counters_match_its_items() {
         )
         .unwrap();
 
-    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), true, None).unwrap();
-    let failed = run.items.iter().filter(|item| item.status == "failed").count();
+    let run = sweep(
+        kb.path(),
+        Some(Source::Claude),
+        Some(store.path()),
+        true,
+        None,
+    )
+    .unwrap();
+    let failed = run
+        .items
+        .iter()
+        .filter(|item| item.status == "failed")
+        .count();
     assert_eq!(run.failed, failed, "the counter matches the items");
     let purged = run
         .items
@@ -1668,7 +1811,14 @@ fn the_receipt_counters_match_its_items() {
 fn the_receipt_measures_the_demotion() {
     let kb = tempfile::tempdir().unwrap();
     let store = tempfile::tempdir().unwrap();
-    let run = sweep(kb.path(), Some(Source::Claude), Some(store.path()), false, None).unwrap();
+    let run = sweep(
+        kb.path(),
+        Some(Source::Claude),
+        Some(store.path()),
+        false,
+        None,
+    )
+    .unwrap();
     assert!(
         run.phase_ms.contains_key("demote"),
         "the receipt names the demotion phase: {:?}",
@@ -1738,10 +1888,10 @@ fn the_checkpoint_records_the_aggregate_purge_and_leaves_no_partial_file() {
          CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type INTEGER,time_created INTEGER,data TEXT);",
     )
     .unwrap();
-    // An old session with two messages: dispatch noise by message count, and
-    // old enough to leave the recency window (2020, in epoch milliseconds).
+    // An old session a dispatcher spawned: dispatch noise by its parent link,
+    // and old enough to leave the recency window (2020, in epoch milliseconds).
     conn.execute(
-        "INSERT INTO session_v2 VALUES('ses_noise',NULL,'/tmp/p',1000,2000)",
+        "INSERT INTO session_v2 VALUES('ses_noise','ses_dispatcher','/tmp/p',1000,2000)",
         [],
     )
     .unwrap();
@@ -1782,8 +1932,8 @@ fn the_checkpoint_records_the_aggregate_purge_and_leaves_no_partial_file() {
     // aggregate purge, so the next slice does not re-triage it. It lives in
     // the knowledge base's own state directory, `<root>/.innen/`.
     let checkpoint_dir = kb.path().join(".innen");
-    let checkpoint = fs::read_to_string(checkpoint_dir.join("sweep-progress.json")).unwrap_or_else(
-        |error| {
+    let checkpoint =
+        fs::read_to_string(checkpoint_dir.join("sweep-progress.json")).unwrap_or_else(|error| {
             panic!(
                 "the checkpoint is missing: {error}; the state directory holds {:?}",
                 fs::read_dir(&checkpoint_dir)
@@ -1793,8 +1943,7 @@ fn the_checkpoint_records_the_aggregate_purge_and_leaves_no_partial_file() {
                         .collect::<Vec<_>>())
                     .unwrap_or_else(|error| vec![format!("<unreadable: {error}>")])
             )
-        },
-    );
+        });
     assert!(
         checkpoint.contains("ses_noise") && checkpoint.contains("innen.sweep-progress.v1"),
         "the checkpoint names the purged session: {checkpoint}"

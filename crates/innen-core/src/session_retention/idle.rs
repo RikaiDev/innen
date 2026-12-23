@@ -47,7 +47,13 @@ static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 /// Linux via `renice`. Best effort — a failed demotion still leaves the
 /// pressure backoff below active, and the sweep must always finish.
 pub(super) fn demote_self() -> bool {
-    let pid = std::process::id().to_string();
+    // The class covers the whole process, so in a test it would slow down
+    // every other test beside it.
+    cfg!(test) || demote(std::process::id())
+}
+
+fn demote(pid: u32) -> bool {
+    let pid = pid.to_string();
     #[cfg(target_os = "macos")]
     let ok = ["/usr/sbin/taskpolicy", "/usr/bin/taskpolicy", "taskpolicy"]
         .iter()
@@ -86,6 +92,9 @@ pub(super) fn cooperative_yield(demoted: bool) {
 /// re-checks the kernel, ending early when the triggering pressure clears and
 /// at the cap regardless — the sweep must always finish on its own.
 pub(super) fn yield_to_pressure() {
+    if cfg!(test) {
+        return;
+    }
     let Some((cap, entered)) = observe_and_decide() else {
         return;
     };
@@ -273,7 +282,11 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn demote_self_uses_a_real_taskpolicy_path() {
-        assert!(demote_self(), "no taskpolicy path succeeded");
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let demoted = demote(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(demoted, "no taskpolicy path succeeded");
     }
 
     #[test]

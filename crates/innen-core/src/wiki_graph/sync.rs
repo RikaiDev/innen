@@ -4,8 +4,8 @@ use super::projection::{
     insert_edge, live_foreign_keys, live_owned_edges, resolve_source, Resolution, WikiResolver,
 };
 use super::types::{DesiredEdge, EdgeKey, SyncReport, WikiGraphError, WikiPage, MANAGED_BY};
-use crate::graph::materialize;
-use crate::journal::Journal;
+use crate::graph::{replay, Fields};
+use crate::journal::{Journal, JournalError};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -105,18 +105,7 @@ pub fn sync(root: &Path, include_outputs: bool) -> Result<SyncReport, WikiGraphE
     let skipped_count = skipped_paths.len() as u64;
 
     let journal = Journal::open(&canonical_root)?;
-    let entries = journal.read_all()?;
-    let events: Vec<Value> = entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "op": entry.op,
-                "payload": entry.payload,
-                "observed_utc": entry.observed_utc,
-            })
-        })
-        .collect();
-    let graph = materialize(&events, None, true);
+    let graph = replay(&canonical_root, Fields::All, None, true).map_err(JournalError::from)?;
 
     assign_ids(&mut pages, &graph)?;
     let resolver = WikiResolver::new(&pages);

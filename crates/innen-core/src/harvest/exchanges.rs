@@ -10,34 +10,33 @@
 //! conclusion, and a pointer to the L1 page — `node_searchable_text`
 //! already indexes `intent`, so the retrieval side needs no change.
 
-use std::path::Path;
-
 use serde_json::{json, Value};
 
-use crate::journal::Journal;
+mod backfill;
+
+pub use backfill::{backfill, ExchangeReport};
 
 /// The intent is the recall key; 2,000 chars is far beyond any phrasing an
 /// agent would query with, and caps the pasted-payload user messages (one
 /// archived session had 5 MB "user" records).
 const INTENT_CAP_CHARS: usize = 2000;
-/// The assistant conclusion carried on the node; the full answer stays in
-/// the L1 page behind the pointer.
+/// The node is what a later session resumes from, so it must stand on its own:
+/// the native transcript is purged and nothing else is promised to survive.
+/// Earlier answers are bounded; the closing ones carry the state and the next
+/// step, so they keep far more.
 const RESPONSE_CAP_CHARS: usize = 1500;
+const CLOSING_RESPONSE_CAP_CHARS: usize = 6000;
+/// How many final exchanges count as closing.
+pub(crate) const CLOSING_EXCHANGES: usize = 5;
 const LABEL_CAP_CHARS: usize = 80;
 
-#[derive(Debug, serde::Serialize)]
-pub struct ExchangeReport {
-    pub sessions_scanned: u64,
-    pub exchanges_journaled: u64,
-    pub edges_journaled: u64,
-    pub skipped_pages: u64,
-    pub noise_neutralized: u64,
-}
-
 struct Exchange {
+    /// The only prompt of a session that otherwise reads as harness text.
+    opening: bool,
     intent: String,
     intent_line: i64,
-    response: String,
+    /// Every answer text of the turn, in order; the last is its conclusion.
+    answers: Vec<String>,
     line_start: i64,
     line_end: i64,
     records: usize,
@@ -49,11 +48,15 @@ struct Exchange {
 /// records - local-command caveats, codex internal context, subagent
 /// system prompts, background-task notifications, bare continuation
 /// commands).
-fn is_noise_intent(content: &str) -> bool {
+pub(crate) fn is_noise_intent(content: &str) -> bool {
     let trimmed = content.trim();
     let lower_prefix = trimmed.get(..80).unwrap_or(trimmed).to_lowercase();
-    const HARNESS_TAGS: [&str; 6] = [
+    const HARNESS_TAGS: [&str; 10] = [
         "<local-command-caveat>",
+        "<local-command-stdout>",
+        "<command-name>",
+        "<command-message>",
+        "<bash-stdout>",
         "<codex_internal_context",
         "<background-task-finished>",
         "<system-reminder>",
@@ -65,6 +68,14 @@ fn is_noise_intent(content: &str) -> bool {
     }
     // Subagent/system prompts open with an identity assignment.
     if lower_prefix.starts_with("you are a ") || lower_prefix.starts_with("you are an ") {
+        return true;
+    }
+    // Turns the harness injects to keep a run going, or relays from a peer.
+    if lower_prefix.starts_with("[compaction]")
+        || lower_prefix.starts_with("continue the objective. report real progress")
+        || lower_prefix.starts_with("another claude session sent a message")
+        || lower_prefix.starts_with("[image: original ")
+    {
         return true;
     }
     // Bare continuation commands: no recallable content.
@@ -81,6 +92,9 @@ fn is_noise_intent(content: &str) -> bool {
             | "繼續吧"
             | "請繼續"
             | "continue if you have next steps, or stop"
+            | "tool loaded."
+            | "[request interrupted by user]"
+            | "[request interrupted by user for tool use]"
     )
 }
 
@@ -92,16 +106,84 @@ fn cap(s: &str, cap: usize) -> String {
     }
 }
 
+/// Bound a text by dropping its middle. An answer opens with the verdict and
+/// closes with the state and the next step; a head-only cut loses exactly the
+/// part a resuming session needs.
+fn cap_middle(s: &str, cap: usize) -> String {
+    let total = s.chars().count();
+    if total <= cap {
+        return s.to_string();
+    }
+    let head = cap / 2;
+    let tail = cap - head;
+    let start: String = s.chars().take(head).collect();
+    let end: String = s.chars().skip(total - tail).collect();
+    format!("{start}\n[… {} chars omitted …]\n{end}", total - cap)
+}
+
+/// Drop the part wrappers some stores project into assistant text. Each is one
+/// physical line (`[step-start] {…}`, `[reasoning sha256=…] {…}`), and left in
+/// place they consume the whole budget before the answer begins.
+fn strip_part_wrappers(content: &str) -> String {
+    const PARTS: [&str; 5] = [
+        "step-start",
+        "step-finish",
+        "reasoning",
+        "tool",
+        "compaction",
+    ];
+    let is_wrapper = |line: &str| {
+        line.strip_prefix('[').is_some_and(|rest| {
+            PARTS.iter().any(|part| {
+                rest.strip_prefix(part).is_some_and(|after| {
+                    after.starts_with("] {")
+                        || (after.starts_with(" sha256=") && after.contains("] {"))
+                })
+            })
+        })
+    };
+    content
+        .lines()
+        .filter(|line| !is_wrapper(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
 /// Fold a page's records into exchanges: a user record opens one, the
-/// following assistant/tool records belong to it, and the last non-empty
-/// assistant content stands as the exchange's conclusion.
+/// following assistant/tool records belong to it.
+///
+/// A session whose every prompt reads as harness text still has to resume, so
+/// its opening prompt then counts as the one intent.
 fn exchanges_from_records(records: Vec<(i64, String, String)>) -> Vec<Exchange> {
     let mut ordered = records;
     ordered.sort_by_key(|(line, _, _)| *line);
+    let exchanges = fold_exchanges(&ordered, None);
+    if !exchanges.is_empty() {
+        return exchanges;
+    }
+    let opening = ordered
+        .iter()
+        .find(|(_, role, content)| role == "user" && !content.trim().is_empty())
+        .map(|(line, _, _)| *line);
+    match opening {
+        Some(line) => fold_exchanges(&ordered, Some(line)),
+        None => Vec::new(),
+    }
+}
+
+/// Whether anything of these records would survive as a resumable turn.
+pub(crate) fn has_exchange(records: &[(i64, String, String)]) -> bool {
+    !exchanges_from_records(records.to_vec()).is_empty()
+}
+
+fn fold_exchanges(records: &[(i64, String, String)], opening: Option<i64>) -> Vec<Exchange> {
     let mut exchanges: Vec<Exchange> = Vec::new();
-    for (line, role, content) in ordered {
+    for (line, role, content) in records {
+        let line = *line;
         if role == "user" {
-            if is_noise_intent(&content) {
+            if is_noise_intent(content) && opening != Some(line) {
                 // A harness record is a boundary, not an intent: it closes
                 // the current exchange and swallows its own answer.
                 continue;
@@ -112,9 +194,10 @@ fn exchanges_from_records(records: Vec<(i64, String, String)>) -> Vec<Exchange> 
                 }
             }
             exchanges.push(Exchange {
-                intent: content,
+                opening: opening == Some(line),
+                intent: content.clone(),
                 intent_line: line,
-                response: String::new(),
+                answers: Vec::new(),
                 line_start: line,
                 line_end: line,
                 records: 1,
@@ -126,54 +209,16 @@ fn exchanges_from_records(records: Vec<(i64, String, String)>) -> Vec<Exchange> 
         };
         open.records += 1;
         open.line_end = line;
-        if role == "assistant" && !content.trim().is_empty() {
-            open.response = content; // the last assistant word is the conclusion
+        if role == "assistant" {
+            let answer = strip_part_wrappers(content);
+            // Some transcripts repeat a text on every part of one message.
+            if !answer.is_empty() && open.answers.last() != Some(&answer) {
+                open.answers.push(answer);
+            }
         }
     }
     exchanges.retain(|exchange| !exchange.intent.trim().is_empty());
     exchanges
-}
-
-fn page_records(path: &Path) -> std::io::Result<Vec<(i64, String, String)>> {
-    use std::io::BufRead as _;
-    let file = std::fs::File::open(path)?;
-    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
-    let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
-    let mut records = Vec::new();
-    loop {
-        buf.clear();
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            break;
-        }
-        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-            buf.pop();
-        }
-        if buf.is_empty() {
-            continue;
-        }
-        let Ok(line) = std::str::from_utf8(&buf) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let line_no = record.get("line").and_then(Value::as_i64).unwrap_or(0);
-        let role = record
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let content = record
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if role.is_empty() {
-            continue;
-        }
-        records.push((line_no, role, content));
-    }
-    Ok(records)
 }
 
 /// The shared journaling core: one exchange node per user intent, plus a
@@ -192,11 +237,20 @@ pub fn journal_exchanges(
     let conversation_id = format!("conversation:{source}:{session_id}");
     let mut exchanges_journaled = 0u64;
     let mut edges_journaled = 0u64;
-    for exchange in exchanges_from_records(records.to_vec()) {
-        let intent = cap(&exchange.intent, INTENT_CAP_CHARS);
-        let response = cap(&exchange.response, RESPONSE_CAP_CHARS);
+    let exchanges = exchanges_from_records(records.to_vec());
+    let closing_from = exchanges.len().saturating_sub(CLOSING_EXCHANGES);
+    for (position, exchange) in exchanges.into_iter().enumerate() {
+        let intent = cap_middle(&exchange.intent, INTENT_CAP_CHARS);
+        // A closing turn may be a long autonomous run whose findings sit in the
+        // notes before the last one, so it keeps all of them.
+        let response = if position >= closing_from {
+            cap_middle(&exchange.answers.join("\n\n"), CLOSING_RESPONSE_CAP_CHARS)
+        } else {
+            let conclusion = exchange.answers.last().map_or("", String::as_str);
+            cap_middle(conclusion, RESPONSE_CAP_CHARS)
+        };
         let node_id = format!("exchange:{source}:{session_id}:{}", exchange.intent_line);
-        let payload = json!({
+        let mut payload = json!({
             "id": node_id,
             "type": "exchange",
             "label": cap(&intent, LABEL_CAP_CHARS),
@@ -209,6 +263,9 @@ pub fn journal_exchanges(
             "line_end": exchange.line_end,
             "records": exchange.records,
         });
+        if exchange.opening {
+            payload["opening"] = json!(true);
+        }
         append("node.upsert", &payload)?;
         exchanges_journaled += 1;
         let edge = json!({
@@ -222,110 +279,96 @@ pub fn journal_exchanges(
     Ok((exchanges_journaled, edges_journaled))
 }
 
-/// Walk every compact page under `00-inbox/harvest/compact/<source>/` and
-/// journal one exchange node per user intent through the shared core. This
-/// is the ONE-TIME backfill for pages archived before the sweep learned to
-/// journal exchanges itself.
-pub fn backfill(root: &Path) -> Result<ExchangeReport, String> {
-    let compact_root = root.join("00-inbox").join("harvest").join("compact");
-    let journal = Journal::open(root).map_err(|e| e.to_string())?;
-    let mut report = ExchangeReport {
-        sessions_scanned: 0,
-        exchanges_journaled: 0,
-        edges_journaled: 0,
-        skipped_pages: 0,
-        noise_neutralized: 0,
-    };
-    let Some(source_dirs) = std::fs::read_dir(&compact_root).ok().map(|entries| {
-        entries
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>()
-    }) else {
-        return Ok(report);
-    };
-    for source_dir in source_dirs {
-        let source = source_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("")
-            .to_string();
-        let Ok(pages) = std::fs::read_dir(&source_dir) else {
-            continue;
-        };
-        for page in pages.flatten() {
-            let page_path = page.path();
-            if page_path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(session_id) = page_path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            let records = match page_records(&page_path) {
-                Ok(records) => records,
-                Err(_) => {
-                    report.skipped_pages += 1;
-                    continue;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn journaled(records: &[(i64, &str, &str)]) -> Vec<Value> {
+        let records: Vec<(i64, String, String)> = records
+            .iter()
+            .map(|(line, role, content)| (*line, role.to_string(), content.to_string()))
+            .collect();
+        let mut nodes = Vec::new();
+        journal_exchanges(
+            &mut |op, payload| {
+                if op == "node.upsert" {
+                    nodes.push(payload.clone());
                 }
-            };
-            if records.is_empty() {
-                report.skipped_pages += 1;
-                continue;
-            }
-            report.sessions_scanned += 1;
-            let page_pointer = page_path
-                .strip_prefix(root)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| page_path.to_string_lossy().to_string());
-            let mut append = |op: &str, payload: &Value| {
-                journal
-                    .append(op, payload)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            };
-            let (nodes, edges) =
-                journal_exchanges(&mut append, &source, &session_id, &records, &page_pointer)?;
-            report.exchanges_journaled += nodes;
-            report.edges_journaled += edges;
-        }
+                Ok(())
+            },
+            "opencode",
+            "ses_test",
+            &records,
+            "page.jsonl",
+        )
+        .unwrap();
+        nodes
     }
-    // Existing noise exchange nodes: neutralized in place — the label
-    // becomes [noise] and the searchable fields empty, so they leave the
-    // retrieval space while the journal keeps the record.
-    let entries = journal.read_all().map_err(|e| e.to_string())?;
-    for entry in &entries {
-        if entry.op != "node.upsert" {
-            continue;
-        }
-        let payload = &entry.payload;
-        if payload.get("type").and_then(Value::as_str) != Some("exchange") {
-            continue;
-        }
-        let Some(intent) = payload.get("intent").and_then(Value::as_str) else {
-            continue;
-        };
-        if !is_noise_intent(intent) {
-            continue;
-        }
-        let Some(id) = payload.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if payload.get("label").and_then(Value::as_str) == Some("[noise]") {
-            continue; // already neutralized
-        }
-        let mut marked = payload.clone();
-        marked["label"] = json!("[noise]");
-        marked["intent"] = json!("");
-        marked["body"] = json!("");
-        journal
-            .append("node.upsert", &marked)
-            .map_err(|e| format!("append noise marker for {id}: {e}"))?;
-        report.noise_neutralized += 1;
+
+    #[test]
+    fn a_long_closing_answer_keeps_its_next_step() {
+        let answer = format!("VERDICT {} NEXT STEP: run the check", "x".repeat(20_000));
+        let nodes = journaled(&[(1, "user", "fix it"), (2, "assistant", &answer)]);
+        let body = nodes[0]["body"].as_str().unwrap();
+        assert!(body.starts_with("VERDICT"));
+        assert!(body.ends_with("NEXT STEP: run the check"));
+        assert!(body.chars().count() < CLOSING_RESPONSE_CAP_CHARS + 60);
     }
-    Ok(report)
+
+    #[test]
+    fn earlier_answers_are_bounded_tighter_than_closing_ones() {
+        let answer = "y".repeat(20_000);
+        let mut records = Vec::new();
+        for turn in 0..7i64 {
+            records.push((turn * 2 + 1, "user", "question"));
+            records.push((turn * 2 + 2, "assistant", answer.as_str()));
+        }
+        let nodes = journaled(&records);
+        let size = |index: usize| nodes[index]["body"].as_str().unwrap().chars().count();
+        assert!(size(1) < 1_600);
+        assert!(size(2) > 5_900);
+        assert!(size(6) > 5_900);
+    }
+
+    #[test]
+    fn part_wrappers_do_not_displace_the_answer() {
+        let answer = "[step-start] {\"type\":\"step-start\"}\n[reasoning sha256=ab bytes=9] {\"text\":\"t\"}\nDone: a.rs\n[step-finish] {\"cost\":0}";
+        let nodes = journaled(&[
+            (1, "user", "do it"),
+            (2, "assistant", answer),
+            (3, "assistant", "[tool] {\"tool\":\"bash\"}"),
+        ]);
+        assert_eq!(nodes[0]["body"], "Done: a.rs");
+    }
+
+    #[test]
+    fn a_closing_turn_keeps_its_findings_and_harness_turns_do_not_split_it() {
+        let nodes = journaled(&[
+            (0, "user", "<command-name>/login</command-name>"),
+            (
+                0,
+                "user",
+                "<local-command-stdout>Login successful</local-command-stdout>",
+            ),
+            (1, "user", "publish it"),
+            (2, "assistant", "Cause: two tests share a lock"),
+            (2, "assistant", "Cause: two tests share a lock"),
+            (3, "user", "Tool loaded."),
+            (4, "assistant", "Next: release again"),
+        ]);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0]["body"],
+            "Cause: two tests share a lock\n\nNext: release again"
+        );
+    }
+
+    #[test]
+    fn ordinary_bracketed_text_is_kept() {
+        let nodes = journaled(&[
+            (1, "user", "q"),
+            (2, "assistant", "[tool] is a label\n[reasoning]"),
+        ]);
+        assert_eq!(nodes[0]["body"], "[tool] is a label\n[reasoning]");
+    }
 }

@@ -13,6 +13,7 @@ use super::sources::{self, Source};
 use super::ReadError;
 
 mod antigravity;
+mod archived;
 mod codex;
 mod copilot;
 mod dash;
@@ -22,6 +23,10 @@ mod kiro;
 mod mcode;
 mod opencode;
 mod time;
+
+pub use archived::{
+    archived_brief, archived_candidates, ArchivedBrief, ArchivedCandidate, ArchivedTurn,
+};
 
 pub(crate) use antigravity::scan_antigravity_sessions;
 pub(crate) use codex::scan_codex_sessions;

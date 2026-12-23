@@ -18,11 +18,24 @@ use std::path::Path;
 /// A manifest-less transcript falls back to the trivial single-turn shape.
 const DISPATCH_MAX_LINES: usize = 4;
 const DISPATCH_MAX_BYTES: u64 = 64 * 1024;
-/// Shared-store sessions at or under this message count are single-prompt
-/// runs (fleet dispatches, one-off Q&A): measured on the production store,
-/// 4,398 of 4,636 opencode sessions (95%) sit at or below it. The owner's
-/// 80/20 contract puts them outside full compaction.
-pub(super) const DISPATCH_MAX_MESSAGES: i64 = 5;
+/// A dispatcher sends one prompt template to many sessions, and each session
+/// takes that single prompt and ends. This many single-prompt sessions opening
+/// with the same text make a template. Message count is not a signal: it
+/// deleted the owner's own short questions and kept long worker runs.
+pub(super) const DISPATCH_TEMPLATE_MIN_SESSIONS: usize = 3;
+const DISPATCH_TEMPLATE_CHARS: usize = 40;
+
+/// The comparable opening of a prompt: whitespace-normalised and bounded, so
+/// the per-task payload behind the template does not tell the runs apart.
+pub(super) fn prompt_opening(prompt: &str) -> String {
+    prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(DISPATCH_TEMPLATE_CHARS)
+        .collect()
+}
 
 #[cfg(test)]
 pub fn is_dispatch_noise(candidate: &Candidate, db: Option<&Path>) -> bool {
@@ -36,7 +49,7 @@ pub fn is_dispatch_noise(candidate: &Candidate, db: Option<&Path>) -> bool {
 pub(super) fn is_dispatch_noise_with(
     candidate: &Candidate,
     db: Option<&Path>,
-    facts: Option<&super::activity::SharedFacts>,
+    facts: Option<&super::facts::SharedFacts>,
 ) -> bool {
     match candidate.source {
         Source::Mcode => {
@@ -74,18 +87,16 @@ pub(super) fn is_dispatch_noise_with(
             }
             let Some(db) = db else { return false };
             let id = candidate.id.as_str();
-            let sql = match candidate.source {
-                Source::Opencode => format!(
-                    "SELECT json_object('d', (parent_id IS NOT NULL AND parent_id <> '') \
-                     OR (SELECT count(*) FROM session_message m \
-                         WHERE m.session_id = session_v2.id) <= {DISPATCH_MAX_MESSAGES}) \
-                     FROM session_v2 WHERE id='{id}'"
-                ),
-                _ => format!(
-                    "SELECT json_object('d', (parent_id IS NOT NULL AND parent_id <> '')) \
-                     FROM session WHERE id='{id}'"
-                ),
+            // Without the bulk facts only the parent link is provable; a
+            // repeated template needs the whole store.
+            let table = match candidate.source {
+                Source::Opencode => "session_v2",
+                _ => "session",
             };
+            let sql = format!(
+                "SELECT json_object('d', (parent_id IS NOT NULL AND parent_id <> '')) \
+                 FROM {table} WHERE id='{id}'"
+            );
             match crate::conversation::sources::sqlite(db, &sql) {
                 Ok(rows) => rows
                     .first()
@@ -98,27 +109,6 @@ pub(super) fn is_dispatch_noise_with(
         }
         _ => false,
     }
-}
-
-/// The bulk-delete rule for dispatch noise.
-///
-/// Two conditions, both required:
-/// - the session is dispatch noise (the classifier above), and
-/// - the store lists no child session for it. A session with children is a
-///   PARENT, and deleting it takes its children with it — the policy blocks
-///   that for the per-session path, and the aggregate path must honour the
-///   same rule instead of fabricating an eligible assessment.
-pub(super) fn is_bulk_dispatch_noise(
-    candidate: &Candidate,
-    db: Option<&Path>,
-    facts: Option<&super::activity::SharedFacts>,
-) -> bool {
-    if let Some(facts) = facts {
-        if facts.has_children(candidate) == Some(true) {
-            return false;
-        }
-    }
-    is_dispatch_noise_with(candidate, db, facts)
 }
 
 #[cfg(test)]
@@ -184,46 +174,57 @@ mod tests {
         assert!(!is_dispatch_noise(&candidate, None));
     }
 
-    /// The opencode dispatch rule reads the shared store: a session with at
-    /// most DISPATCH_MAX_MESSAGES messages is a single-prompt run (fleet
-    /// dispatch or one-off Q&A) — measured at 95% of the store — and a session
-    /// that carries a parent id is a dispatch run too, because the dispatcher
-    /// spawned it. The rule is "carries a parent OR has few messages", not
-    /// "has no parent AND few messages".
+    /// Repeated single-prompt runs are dispatches; the owner's own question is
+    /// not, however short, and neither is a conversation with several turns.
     #[test]
-    fn a_short_opencode_session_is_dispatch_noise() {
+    fn a_repeated_single_prompt_is_dispatch_noise_and_a_short_question_is_not() {
         let store = tempfile::tempdir().unwrap();
         let db = store.path().join("opencode.db");
-        for sql in [
-            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,time_updated INTEGER);",
-            "CREATE TABLE session_message(message_id TEXT PRIMARY KEY,session_id TEXT);",
-        ] {
-            let status = std::process::Command::new("sqlite3")
-                .arg(&db)
-                .arg(sql)
-                .status()
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,time_updated INTEGER);
+             CREATE TABLE session_message(id INTEGER PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,data TEXT);",
+        )
+        .unwrap();
+        let add = |id: &str, prompts: &[&str], replies: usize| {
+            conn.execute("INSERT INTO session_v2 VALUES(?1, NULL, 0)", [id])
                 .unwrap();
-            assert!(status.success(), "{sql}");
-        }
-        let exec = |sql: &str| {
-            std::process::Command::new("sqlite3")
-                .arg(&db)
-                .arg(sql)
-                .status()
-                .unwrap()
+            let mut seq = 0i64;
+            let mut row = |kind: &str, text: &str| {
+                seq += 1;
+                conn.execute(
+                    "INSERT INTO session_message(session_id,type,seq,data) VALUES(?1,?2,?3,?4)",
+                    rusqlite::params![
+                        id,
+                        kind,
+                        seq,
+                        serde_json::json!({ "text": text }).to_string()
+                    ],
+                )
+                .unwrap();
+            };
+            for prompt in prompts {
+                row("user", prompt);
+            }
+            for _ in 0..replies {
+                row("assistant", "answer");
+            }
         };
-        exec("INSERT INTO session_v2 VALUES('ses_short', NULL, 0);");
-        for n in 0..3 {
-            exec(&format!(
-                "INSERT INTO session_message VALUES('m{n}', 'ses_short');"
-            ));
-        }
-        exec("INSERT INTO session_v2 VALUES('ses_deep', NULL, 0);");
-        for n in 0..40 {
-            exec(&format!(
-                "INSERT INTO session_message VALUES('dm{n}', 'ses_deep');"
-            ));
-        }
+        let template = "You review one unit of a report against the rubric below. Unit";
+        add("ses_run1", &[&format!("{template} 1")], 1);
+        add("ses_run2", &[&format!("{template}\n 2")], 1);
+        add("ses_run3", &[&format!("{template} 3")], 60);
+        add("ses_question", &["Which port does the dev server use?"], 1);
+        add(
+            "ses_talk",
+            &[&format!("{template} 4"), "Now explain why"],
+            2,
+        );
+        add("ses_opened", &[], 0);
+        conn.execute_batch(
+            "INSERT INTO session_message(session_id,type,seq,data) VALUES('ses_opened','idle',1,'{}')",
+        )
+        .unwrap();
         let candidate = |id: &str| Candidate {
             id: id.into(),
             source: Source::Opencode,
@@ -232,8 +233,14 @@ mod tests {
             project: None,
             parent_id: None,
         };
-        assert!(is_dispatch_noise(&candidate("ses_short"), Some(&db)));
-        assert!(!is_dispatch_noise(&candidate("ses_deep"), Some(&db)));
+        let facts = crate::session_retention::facts::SharedFacts::build(&[candidate("ses_run1")]);
+        let noise = |id: &str| is_dispatch_noise_with(&candidate(id), Some(&db), Some(&facts));
+        assert!(noise("ses_run1"));
+        assert!(noise("ses_run2"));
+        assert!(noise("ses_run3"), "a long worker run is still a dispatch");
+        assert!(noise("ses_opened"), "only an idle marker is empty");
+        assert!(!noise("ses_question"));
+        assert!(!noise("ses_talk"));
     }
 
     /// A session the dispatcher spawned carries a parent id, however long its

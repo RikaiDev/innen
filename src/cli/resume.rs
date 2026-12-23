@@ -1,5 +1,5 @@
 use super::util::is_human;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub(super) struct ResumeArgs {
@@ -46,7 +46,57 @@ pub(super) struct ResumeArgs {
     limit: Option<u16>,
 }
 
-pub(super) fn cmd_resume(format: &str, args: &ResumeArgs) -> i32 {
+/// Purged conversations of a project, when a knowledge base is configured.
+fn archived_for(
+    root: Option<&Path>,
+    project: &Path,
+) -> Vec<innen_core::conversation::resume::ArchivedCandidate> {
+    root.and_then(|root| {
+        innen_core::conversation::resume::archived_candidates(root, project)
+            .map_err(|error| eprintln!("warning: archived conversations unavailable: {error}"))
+            .ok()
+    })
+    .unwrap_or_default()
+}
+
+fn print_archived(archived: &[innen_core::conversation::resume::ArchivedCandidate]) {
+    if !archived.is_empty() {
+        eprintln!("Archived conversations (native transcript purged, still resumable):");
+    }
+    for c in archived {
+        eprintln!(
+            "  - {} ({}, modified: {}, {} turns): {}",
+            c.id,
+            c.source,
+            c.modified.as_deref().unwrap_or("unknown"),
+            c.turns,
+            c.last_user.replace('\n', " ")
+        );
+    }
+}
+
+/// Print the archived context of a purged session. `None` when the journal has
+/// no usable turn for it, so the caller reports its own error.
+fn resume_archived(root: Option<&Path>, format: &str, source: &str, id: &str) -> Option<i32> {
+    match innen_core::conversation::resume::archived_brief(root?, source, id) {
+        Ok(Some(brief)) => {
+            let output = if is_human(format) {
+                serde_json::to_string_pretty(&brief)
+            } else {
+                serde_json::to_string(&brief)
+            };
+            println!("{}", output.expect("archived brief serializes"));
+            Some(0)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("error: {error}");
+            Some(1)
+        }
+    }
+}
+
+pub(super) fn cmd_resume(root: Option<PathBuf>, format: &str, args: &ResumeArgs) -> i32 {
     let (uuid, source_override) = match &args.uuid {
         Some(id) => (id.clone(), None),
         None => {
@@ -72,8 +122,10 @@ pub(super) fn cmd_resume(format: &str, args: &ResumeArgs) -> i32 {
                     project,
                     candidates,
                 }) => {
+                    let archived = archived_for(root.as_deref(), &project);
                     let report = serde_json::json!({
                         "status": "ambiguous",
+                        "archived": archived,
                         "project": project,
                         "count": candidates.len(),
                         "candidates": candidates,
@@ -92,6 +144,7 @@ pub(super) fn cmd_resume(format: &str, args: &ResumeArgs) -> i32 {
                                 c.modified.as_deref().unwrap_or("unknown")
                             );
                         }
+                        print_archived(&archived);
                         eprintln!("Specify session ID with: innen resume <session-id>");
                     } else {
                         println!("{}", serde_json::to_string(&report).unwrap());
@@ -99,8 +152,10 @@ pub(super) fn cmd_resume(format: &str, args: &ResumeArgs) -> i32 {
                     return 1;
                 }
                 Ok(innen_core::conversation::resume::ResumeTarget::NotFound { project }) => {
+                    let archived = archived_for(root.as_deref(), &project);
                     let report = serde_json::json!({
                         "status": "not_found",
+                        "archived": archived,
                         "project": project,
                         "message": format!(
                             "no candidate sessions found for project {}; specify session ID with: innen resume <session-id>",
@@ -112,6 +167,7 @@ pub(super) fn cmd_resume(format: &str, args: &ResumeArgs) -> i32 {
                             "No candidate sessions found for project {}.",
                             project.display()
                         );
+                        print_archived(&archived);
                         eprintln!("Specify session ID with: innen resume <session-id>");
                     } else {
                         println!("{}", serde_json::to_string(&report).unwrap());
@@ -173,6 +229,11 @@ pub(super) fn cmd_resume(format: &str, args: &ResumeArgs) -> i32 {
                 }
             }
             Err(error) => {
+                if error.is_not_found() {
+                    if let Some(code) = resume_archived(root.as_deref(), format, source, &uuid) {
+                        return code;
+                    }
+                }
                 eprintln!("error: {error}");
                 return 1;
             }

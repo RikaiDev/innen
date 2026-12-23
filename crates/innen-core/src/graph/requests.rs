@@ -11,7 +11,8 @@
 use super::adjacency::{
     has_valid_provenance, validate, AdjacencyError, EdgeType, Endpoint, NodeType,
 };
-use super::materialize::{is_uri_shape, materialize};
+use super::materialize::{is_uri_shape, Folder};
+use super::replay::{replay, Fields};
 use std::path::Path;
 
 /// Why [`check_node_provenance`] rejected a `node.upsert` write.
@@ -57,37 +58,22 @@ pub fn validate_relate_request(
 ) -> Result<(), AdjacencyError> {
     let mut from_ty_opt: Option<NodeType> = None;
     let mut to_ep_opt: Option<Endpoint> = None;
-    if let Ok(journal) = crate::journal::Journal::open(root) {
-        if let Ok(entries) = journal.read_all() {
-            let events: Vec<serde_json::Value> = entries
-                .iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "op": e.op,
-                        "payload": e.payload,
-                        "observed_utc": e.observed_utc,
-                    })
-                })
-                .collect();
-            let m = materialize(&events, None, true);
-            if let Some(node) = m.nodes.get(from) {
-                let ty = node
-                    .get("type")
+    if let Ok(m) = replay(root, Fields::Only(&["type"]), None, true) {
+        let node_type = |id: &str| {
+            m.nodes.get(id).map(|node| {
+                node.get("type")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Custom");
-                from_ty_opt = Some(ty.parse().unwrap());
-            }
-            if is_uri_shape(to) {
-                to_ep_opt = Some(Endpoint::Uri(to.to_string()));
-            } else if let Some(node) = m.nodes.get(to) {
-                let ty = node
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Custom");
-                let nt: NodeType = ty.parse().unwrap();
-                to_ep_opt = Some(Endpoint::Node(nt));
-            }
-        }
+                    .unwrap_or("Custom")
+                    .parse::<NodeType>()
+                    .unwrap()
+            })
+        };
+        from_ty_opt = node_type(from);
+        to_ep_opt = if is_uri_shape(to) {
+            Some(Endpoint::Uri(to.to_string()))
+        } else {
+            node_type(to).map(Endpoint::Node)
+        };
     }
     if let (Some(from_ty), Some(to_ep)) = (from_ty_opt, to_ep_opt) {
         validate(&from_ty, edge, &to_ep, provenance)
@@ -151,35 +137,29 @@ pub fn validate_relate_request_strict(
     allow_dangling: bool,
 ) -> Result<(), RelateRequestError> {
     let journal_path = root.join(".innen/journal.jsonl");
-    let content = match std::fs::read_to_string(&journal_path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(RelateRequestError::JournalRead {
-                path: journal_path.display().to_string(),
-                detail: error.to_string(),
-            });
-        }
+    let read_error = |error: std::io::Error| RelateRequestError::JournalRead {
+        path: journal_path.display().to_string(),
+        detail: error.to_string(),
     };
-    let mut events = Vec::new();
-    for (index, line) in content.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+    let mut folder = Folder::new(Fields::Only(&["type"]));
+    let mut invalid = None;
+    crate::journal::for_each_line(root, |line| {
+        match serde_json::from_slice::<crate::journal::JournalEntry>(line.bytes) {
+            Ok(entry) => folder.apply(&entry.op, &entry.payload, Some(&entry.observed_utc)),
+            Err(error) if invalid.is_none() => invalid = Some((line.number, error.to_string())),
+            Err(_) => {}
         }
-        let entry: crate::journal::JournalEntry =
-            serde_json::from_str(line).map_err(|error| RelateRequestError::InvalidJournal {
-                path: journal_path.display().to_string(),
-                line: index + 1,
-                detail: error.to_string(),
-            })?;
-        events.push(serde_json::json!({
-            "op": entry.op,
-            "payload": entry.payload,
-            "observed_utc": entry.observed_utc,
-        }));
+        Ok::<(), std::io::Error>(())
+    })
+    .map_err(read_error)?;
+    if let Some((line, detail)) = invalid {
+        return Err(RelateRequestError::InvalidJournal {
+            path: journal_path.display().to_string(),
+            line,
+            detail,
+        });
     }
-
-    let graph = materialize(&events, None, true);
+    let graph = folder.finish(None, true);
     let from_ty = graph.nodes.get(from).map(|node| {
         node.get("type")
             .and_then(|value| value.as_str())

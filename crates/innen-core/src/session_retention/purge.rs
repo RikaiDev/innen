@@ -161,6 +161,7 @@ pub(super) fn purge_candidate(
         "source": source.as_str(),
         "source_sha256": assessment.source_sha256,
         "attempt_id": attempt_id,
+        "parent_id": candidate.parent_id,
         "deleted_targets": deleted_targets,
         "observed_utc": observed_utc_now(),
     });

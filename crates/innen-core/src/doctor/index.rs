@@ -20,9 +20,7 @@ fn journal_len_now(root: &Path) -> Option<u64> {
 }
 
 fn journal_sha256_now(root: &Path) -> Option<String> {
-    fs::read(journal_path(root))
-        .map(|bytes| crate::ids::sha256_hex(&bytes))
-        .ok()
+    crate::ids::sha256_file(&journal_path(root)).ok()
 }
 
 fn read_meta(root: &Path) -> Option<(u64, String)> {

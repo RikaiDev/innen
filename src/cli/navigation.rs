@@ -99,7 +99,13 @@ pub(super) fn cmd_project(root: &std::path::Path, format: &str, id: &str) -> i32
 }
 
 pub(super) fn cmd_status(root: &std::path::Path, format: &str) -> i32 {
-    let s = innen_core::parity::status(root);
+    let s = match innen_core::parity::status(root) {
+        Ok(status) => status,
+        Err(e) => {
+            eprintln!("error: read journal: {e}");
+            return 1;
+        }
+    };
     if is_human(format) {
         println!("nodes\tedges\tevents\tartifacts");
         println!("{}\t{}\t{}\t{}", s.nodes, s.edges, s.events, s.artifacts);

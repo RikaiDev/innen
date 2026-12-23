@@ -49,7 +49,6 @@ impl Layer {
 #[derive(Debug)]
 pub(super) struct LayeredRecord {
     pub line: usize,
-    pub layer: Layer,
     pub event: Value,
 }
 
@@ -107,7 +106,7 @@ pub(super) fn fold(
     if role == "user" {
         layered.accounting.user_lines += 1;
     }
-    layered.records.push(LayeredRecord { line, layer, event });
+    layered.records.push(LayeredRecord { line, event });
 }
 
 /// The evidence digest of a dropped tool-output body: sha256 of the full
@@ -190,10 +189,10 @@ mod tests {
             (3, "tool", tool_body),
         ]);
         assert_eq!(layered.records.len(), 3);
-        assert_eq!(layered.records[0].layer, Layer::Intent);
+        assert_eq!(layered.accounting.covered[0].1, "intent");
         assert_eq!(layered.records[0].event["content"], "請看一下這個群組");
-        assert_eq!(layered.records[1].layer, Layer::Reasoning);
-        assert_eq!(layered.records[2].layer, Layer::Action);
+        assert_eq!(layered.accounting.covered[1].1, "reasoning");
+        assert_eq!(layered.accounting.covered[2].1, "action");
         assert_eq!(
             layered.records[2].event["bytes"],
             tool_body.len(),

@@ -168,12 +168,9 @@ pub(super) fn compact_and_attest(
             )));
         }
     }
-    fs::rename(&partial, &path).map_err(|error| io(&path, error))?;
-
-    // Create compressed conversation with semantic extraction
-    let conversation_id = format!("conversation:{source}:{}", candidate.id);
     let records = crate::conversation::read_all_dialogue(&located, &candidate.id)?;
     if records.is_empty() {
+        let _ = fs::remove_file(&partial);
         // An empty dialogue means the read layer cannot see this session's
         // content (a storage generation the reader does not support, not an
         // empty session). Attesting nothing and purging the native bytes
@@ -184,6 +181,38 @@ pub(super) fn compact_and_attest(
             "dialogue read produced no records; refusing to compact and purge a session the read layer cannot see".into(),
         ));
     }
+    let exchange_records: Vec<(i64, String, String)> = layered
+        .records
+        .iter()
+        .map(|record| {
+            (
+                record.line as i64,
+                record
+                    .event
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                record
+                    .event
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        })
+        .collect();
+    // The exchanges are all that a later session resumes from.
+    if !crate::harvest::exchanges::has_exchange(&exchange_records) {
+        let _ = fs::remove_file(&partial);
+        return Err(Error::Proof(
+            "no prompt in the dialogue could be resumed from; refusing to purge the session".into(),
+        ));
+    }
+    fs::rename(&partial, &path).map_err(|error| io(&path, error))?;
+
+    // Create compressed conversation with semantic extraction
+    let conversation_id = format!("conversation:{source}:{}", candidate.id);
     let latest_checkpoint =
         crate::conversation::checkpoint::latest_checkpoint_for_session(root, &candidate.id)?;
     let compress_started = std::time::Instant::now();
@@ -266,130 +295,28 @@ pub(super) fn compact_and_attest(
     // The recall bridge, at compaction time: one exchange node per user
     // intent (verbatim) plus the assistant conclusion and the page pointer,
     // so an agent's question hits the intent directly instead of hunting
-    // through the L1 page. Best effort — a failed exchange journal never
-    // fails the compaction; the backfill fills the gap.
+    // through the L1 page. These nodes are what a later session resumes from,
+    // so a failure here refuses the compaction and keeps the native session.
     {
-        let exchange_records: Vec<(i64, String, String)> = layered
-            .records
-            .iter()
-            .map(|record| {
-                (
-                    record.line as i64,
-                    record
-                        .event
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    record
-                        .event
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                )
-            })
-            .collect();
         let mut exchange_append = |op: &str, payload: &Value| {
             append(op, payload.clone())
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         };
-        if let Err(error) = crate::harvest::exchanges::journal_exchanges(
+        crate::harvest::exchanges::journal_exchanges(
             &mut exchange_append,
             source,
             &candidate.id,
             &exchange_records,
             &relative.to_string_lossy(),
-        ) {
-            eprintln!("warning: exchange journaling for {}: {error}", candidate.id);
-        }
+        )
+        .map_err(Error::Journal)?;
     }
     append(
         "edge.assert",
         json!({"from": node_id, "type": "DERIVED_FROM", "to": conversation_id}),
     )?;
 
-    // Exchange nodes: one per user turn — the retrieval granularity of the
-    // graph (v0.26.0, #1). The intent is verbatim; the response is the last
-    // reasoning line's leading text with a pointer back to the archive, so
-    // nodes stay small and the full exchange loads on demand.
-    struct ExchangeDraft {
-        open_line: usize,
-        intent: Value,
-        response: Option<Value>,
-        response_line: usize,
-        actions: usize,
-    }
-    let mut exchanges: Vec<ExchangeDraft> = Vec::new();
-    for record in &layered.records {
-        match record.layer {
-            layers::Layer::Intent => exchanges.push(ExchangeDraft {
-                open_line: record.line,
-                intent: record.event.clone(),
-                response: None,
-                response_line: record.line,
-                actions: 0,
-            }),
-            layers::Layer::Reasoning => match exchanges.last_mut() {
-                Some(last) => {
-                    last.response = Some(record.event.clone());
-                    last.response_line = record.line;
-                }
-                None => exchanges.push(ExchangeDraft {
-                    open_line: record.line,
-                    intent: record.event.clone(),
-                    response: Some(record.event.clone()),
-                    response_line: record.line,
-                    actions: 0,
-                }),
-            },
-            layers::Layer::Action => match exchanges.last_mut() {
-                Some(last) => last.actions += 1,
-                None => exchanges.push(ExchangeDraft {
-                    open_line: record.line,
-                    intent: json!({}),
-                    response: None,
-                    response_line: record.line,
-                    actions: 1,
-                }),
-            },
-        }
-    }
-    for exchange in &exchanges {
-        let exchange_id = format!("exchange:{source}:{}:{}", candidate.id, exchange.open_line);
-        let response = exchange
-            .response
-            .as_ref()
-            .and_then(|event| event["content"].as_str())
-            .map(|content| {
-                content
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(300)
-                    .collect::<String>()
-            });
-        append(
-            "node.upsert",
-            json!({
-                "id": exchange_id,
-                "type": "Exchange",
-                "label": format!("exchange {source}:{}:{}", candidate.id, exchange.open_line),
-                "intent": exchange.intent["content"].as_str().unwrap_or(""),
-                "response": response,
-                "response_line": exchange.response_line,
-                "actions": exchange.actions,
-                "session_id": candidate.id,
-                "provenance": "innen layered compaction",
-            }),
-        )?;
-        append(
-            "edge.assert",
-            json!({"from": exchange_id, "type": "PART_OF", "to": conversation_id}),
-        )?;
-    }
     append(
         "node.upsert",
         json!({

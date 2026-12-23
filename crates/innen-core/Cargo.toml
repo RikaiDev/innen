@@ -6,6 +6,7 @@ edition = "2021"
 rust-version = "1.90"
 
 [dependencies]
+memchr = "2.8.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -21,7 +22,7 @@ walkdir = { workspace = true }
 regex = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
-rusqlite = "0.40"
+rusqlite = "0.44"
 
 [dev-dependencies]
 tempfile = { workspace = true }
