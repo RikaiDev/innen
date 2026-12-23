@@ -176,6 +176,7 @@ fn backoff_cap_for(
 
 /// A thermal/performance warning reported by the OS. Parsed out so the
 /// decision is testable without a hot machine.
+#[cfg(any(target_os = "macos", test))]
 fn thermal_warning_from_pmset(text: &str) -> bool {
     !text.contains("No thermal warning level has been recorded")
         || !text.contains("No performance warning level has been recorded")
